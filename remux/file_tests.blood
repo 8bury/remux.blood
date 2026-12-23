@@ -323,3 +323,46 @@ test "damaged files are refused" {
         }
     }
 }
+
+priv fn count_packets() -> (u64, bool) needs { Source } fails { Error } {
+    let media = open()?
+    let p = media.packets()
+    let count: u64 = 0
+    while p.next(media)?.is_some() { count += 1 }
+    (count, p.truncated())
+}
+
+test "reading goes on at the next cluster after damage" {
+    let first = cluster(0, [simple_block(1, 0, true, [1]), simple_block(1, 40, false, [2])])
+    let last = cluster(2000, [simple_block(1, 0, true, [3]), simple_block(1, 40, false, [4])])
+    // Zeros, an unknown element that ends nowhere, a block larger than the file, and a false cluster.
+    let false_start = id_bytes(CLUSTER)
+    false_start.push_bytes([0x84, 9, 9, 9, 9])
+    let bad: Vec<Vec<u8>> = [[0, 0, 0, 0], [0x4a, 0xaa, 0x83, 7, 7, 7, 7, 7], [0xa3, 0x01, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], move false_start]
+    for junk in move bad {
+        let parts: Vec<Vec<u8>> = [element(EBML, []), element(SEGMENT, join([element(TRACKS, video_entry()), first.clone(), move junk, last.clone()]))]
+        provide { Source.Memory(join(parts)) } {
+            let (count, truncated) = count_packets()?
+            assert count == 4 && truncated
+        }
+    }
+}
+
+test "an unknown element is skipped and not taken for damage" {
+    let parts: Vec<Vec<u8>> = [cluster(0, [simple_block(1, 0, true, [1]), element(0x4aaa, [1, 2, 3]), simple_block(1, 40, false, [2])])]
+    let inside: Vec<Vec<u8>> = [element(TRACKS, video_entry())]
+    inside.append_move(move parts)
+    provide { Source.Memory(join([element(EBML, []), element(SEGMENT, join(inside))])) } {
+        let (count, truncated) = count_packets()?
+        assert count == 2 && !truncated
+    }
+}
+
+test "junk before the first header is skipped" {
+    let junk = Vec.filled(135, 0x0au8)
+    let inside = join([move junk, element(TRACKS, video_entry()), cluster(0, [simple_block(1, 0, true, [1])])])
+    provide { Source.Memory(join([element(EBML, []), element(SEGMENT, inside)])) } {
+        let (count, _) = count_packets()?
+        assert count == 1
+    }
+}

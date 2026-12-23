@@ -97,6 +97,8 @@ pub fn Track.codec_name(t: Track) -> Option<str> {
     if name.is_empty() { .None } else { .Some(name) }
 }
 
+priv const MP3_NAME: str = "mp4a.6b"
+
 priv fn encrypted(kind: str) -> bool { kind == "encv" || kind == "enca" || kind == "drmi" || kind == "drms" }
 
 priv fn plain_name(codec: Codec) -> str {
@@ -117,7 +119,7 @@ priv fn track_config(t: MuxTrack) -> Option<Config> {
         .Av1 => av1_config(t.codec_private),
         .Vp9 => vp9_config(t.codec_private, t.color),
         .Aac => aac_sound(t.codec_private, t.sample_rate, t.channels),
-        .Mp3 => .Some(Config { kind: "mp4a", box: "esds", data: elementary(0x6b, .None), name: "mp4a.6b" }),
+        .Mp3 => .Some(Config { kind: "mp4a", box: "esds", data: elementary(0x6b, .None), name: MP3_NAME }),
         .Opus => opus_config(t.codec_private),
         .Flac => flac_config(t.codec_private),
         .Ac3 if t.codec_private.len() == 3 => .Some(Config { kind: "ac-3", box: "dac3", data: t.codec_private.clone(), name: "ac-3" }),
@@ -158,15 +160,20 @@ priv fn track_entry(t: MuxTrack, index: u64) -> (Vec<u8>, str) fails { Error } {
     (if t.kind is .Video { visual_entry(found, t) } else { sound_entry(found, t) }, found.name.clone())
 }
 
-/// The MIME type of the output with its codecs, as `MediaSource.isTypeSupported` and HLS
-/// playlists want it.
+/// The MIME type of the output with its codecs, as `MediaSource.isTypeSupported` and
+/// `addSourceBuffer` want it. A codec that several tracks use is there once for each track, because
+/// Chromium counts them. MP3 is called `mp3`: browsers do not know its RFC 6381 name in MP4.
 pub fn Muxer.mime(m: Muxer) -> str {
     let kind = if m.tracks.any({ t => t.kind is .Video }) { "video" } else { "audio" }
-    let codecs = m.codecs()
+    let names: Vec<str> = []
+    for name in m.names {
+        if !name.is_empty() { names.push(if name == MP3_NAME { "mp3" } else { name.clone() }) }
+    }
+    let codecs = std.text.join(names, ", ")
     if codecs.is_empty() { "$kind/mp4" } else { "$kind/mp4; codecs=\"$codecs\"" }
 }
 
-/// The codec names of all tracks, each once, separated by `, `.
+/// The RFC 6381 names of all codecs, each once, separated by `, `, as HLS playlists want them.
 pub fn Muxer.codecs(m: Muxer) -> str {
     let out: Vec<str> = []
     for name in m.names { if !name.is_empty() && !out.contains(name) { out.push(name.clone()) } }
@@ -217,7 +224,8 @@ priv const MAX_FRAGMENT_BYTES: u64 = 0x70000000
 /// video track. `sequence` should grow by one from fragment to fragment, starting at 1.
 ///
 /// Each packet lasts until the next one of its track is decoded. The last one uses its own
-/// `duration`, or else what its codec or the packet before it suggests.
+/// `duration`, or else what its codec or the packet before it suggests. Without `dts` the last
+/// packet shown does not last longer than its own `duration` either.
 pub fn Muxer.fragment(m: Muxer, sequence: u32, packets: [Packet]) -> Vec<u8> fails { Error } {
     let runs: Vec<Run> = []
     let total: u64 = 0
@@ -276,6 +284,12 @@ priv fn track_run(t: MuxTrack, index: u64, packets: [Packet], chosen: Vec<u64>) 
             latest = std.num.min(latest - 1, shown[i])
             decoded[i] = std.num.min(decoded[i], latest)
         }
+        // The last picture shown may not run into the next fragment: Firefox then drops the pictures
+        // there when the fragments come out of order.
+        let k = last_shown(shown)
+        if k + 1 < decoded.len() && packets[chosen[k]].duration is .Some(own) && own > 0 {
+            decoded[k + 1] = std.num.min(decoded[k + 1], decoded[k] + std.num.min(own, MAX_TIME.to_u64()).to_i64())
+        }
     }
     let pieces: Vec<Piece> = Vec.with_capacity(chosen.len())
     let bytes: u64 = 0
@@ -294,6 +308,12 @@ priv fn track_run(t: MuxTrack, index: u64, packets: [Packet], chosen: Vec<u64>) 
         pieces.push(Piece { duration: duration.to_u32(), size: size.to_u32(), key: packets[n].key, shift: shift.to_i32() })
     }
     Run { id: index.to_u32() + 1, base: decoded[0].to_u64(), pieces: move pieces, bytes }
+}
+
+priv fn last_shown(shown: Vec<i64>) -> u64 {
+    let best: u64 = 0
+    for i in 1..shown.len() { if shown[i] > shown[best] { best = i } }
+    best
 }
 
 priv fn last_duration(t: MuxTrack, p: Packet, before: Vec<Piece>, index: u64) -> i64 fails { Error } {

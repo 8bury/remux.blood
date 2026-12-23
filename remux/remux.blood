@@ -302,10 +302,10 @@ pub fn Remuxer.init(r: Remuxer) -> Vec<u8> { r.muxer.init() }
 /// Makes one segment. The [[Source]] must be the same file the `Media` was opened from.
 pub fn Remuxer.segment(r: Remuxer, index: u64) -> Vec<u8> needs { Source } fails { Error } {
     if index >= r.segments.len() { fail .NoSuchSegment { segment: index } }
-    let packets = collect(r, index)?
+    let (packets, stop) = collect(r, index)?
     if packets.is_empty() { fail .EmptyFragment }
     let end = NANOS.ticks(r.segments[index].start + r.segments[index].duration)
-    for i in 0..r.routes.len() { retime(r, i, end, mut packets) }
+    for i in 0..r.routes.len() { retime(r, i, end, if i == r.guide { stop } else { .None }, mut packets) }
     let chosen = r.tracks()
     r.muxer.fragment(index.to_u32() + 1, packets) catch { e => fail source_track(e, chosen) }
 }
@@ -315,8 +315,9 @@ pub fn Remuxer.segment(r: Remuxer, index: u64) -> Vec<u8> needs { Source } fails
 priv const INTERLEAVE_SECONDS: f64 = 3.0
 priv const MAX_SEGMENT_PACKETS: u64 = 1_000_000
 
-// The packets of a segment with their source times, and with `track` counting routes.
-priv fn collect(r: Remuxer, index: u64) -> Vec<Packet> needs { Source } fails { Error } {
+// The packets of a segment with their source times, and with `track` counting routes. Also the time
+// of the first picture shown after it. That can be one stored behind the next keyframe (open GOP).
+priv fn collect(r: Remuxer, index: u64) -> (Vec<Packet>, Option<i64>) needs { Source } fails { Error } {
     let guide = r.routes[r.guide].source
     let start: Option<i64> = if index > 0 { .Some(r.spots[index].at) } else { .None }
     let end: Option<i64> = if index + 1 < r.spots.len() { .Some(r.spots[index + 1].at) } else { .None }
@@ -342,6 +343,7 @@ priv fn collect(r: Remuxer, index: u64) -> Vec<Packet> needs { Source } fails { 
     let done: Vec<bool> = [false for _ in r.routes]
     let out: Vec<Packet> = []
     let total: u64 = 0
+    let stop: Option<i64> = .None
     while p.next(r.media)? is .Some(found) {
         let packet = move found
         let source = packet.track
@@ -350,6 +352,18 @@ priv fn collect(r: Remuxer, index: u64) -> Vec<Packet> needs { Source } fails { 
         let when = nanos_of(r.media, source, packet.pts)
         if route != r.guide && when < from { continue }
         let after = if route == r.guide { packet.key && end is .Some(at) && packet.pts >= at } else { end.is_some() && when >= to }
+        if route == r.guide && packet.dts.is_none() {
+            if stop is .Some(first) {
+                if packet.pts < (end ?? first) {
+                    stop = .Some(std.num.min(first, packet.pts))
+                    continue
+                }
+                after = true
+            } else if after {
+                stop = .Some(packet.pts)
+                continue
+            }
+        }
         if after {
             done[route] = true
             p.wanted[source] = false
@@ -361,7 +375,7 @@ priv fn collect(r: Remuxer, index: u64) -> Vec<Packet> needs { Source } fails { 
         packet.track = route
         out.push(move packet)
     }
-    out
+    (out, stop)
 }
 
 // Where a track's part of a segment starts: at a keyframe for the guide, anywhere for the others.
@@ -375,8 +389,8 @@ priv fn first_sample(media: Media, track: u64, from: i64, guide: bool) -> u64 {
 }
 
 // Moves the packets of one route to output ticks, counted from the start of the output. The segment
-// ends at `end`, in nanoseconds of the output.
-priv fn retime(r: Remuxer, index: u64, end: i64, mut packets: Vec<Packet>) {
+// ends at `end`, in nanoseconds of the output, or for this track at `stop`, in its source time.
+priv fn retime(r: Remuxer, index: u64, end: i64, stop: Option<i64>, mut packets: Vec<Packet>) {
     let base = r.routes[index].base
     let out = r.routes[index].out
     let origin = r.routes[index].origin
@@ -427,7 +441,11 @@ priv fn retime(r: Remuxer, index: u64, end: i64, mut packets: Vec<Packet>) {
     } else {
         std.num.max(out.den.to_u64() / 25, 1)
     }
-    let left = NANOS.convert(end, out) - decoded[count - 1]
+    let close = if stop is .Some(at) { base.convert(at, out) - origin } else { NANOS.convert(end, out) }
+    let left = close - decoded[count - 1]
     if left > 0 { usual = std.num.min(left.to_u64(), usual.saturating_mul(4)) }
     packets[last].duration = .Some(usual)
+    // With B-frames the last picture shown is not the last one decoded.
+    let final = own[last_shown(shown)]
+    packets[final].duration = .Some(usual)
 }

@@ -103,7 +103,9 @@ while packets.next(media)? is .Some(packet) {
 
 Times are integers that count `Track.time_base`. Use `time_base.seconds(pts)` for seconds and
 `time_base.convert(pts, other)` for another time base. Matroska does not store decode times, so
-there `dts` is `.None`. `packets.truncated()` tells whether the file ended early or was damaged.
+there `dts` is `.None`. After damage in a
+Matroska file, reading goes on at the next cluster. `packets.truncated()` tells whether the file
+ended early or something was damaged.
 
 ### Muxing your own packets
 
@@ -126,8 +128,10 @@ let first = muxer.fragment(1, packets)?      // [remux.Packet], times in 1/90000
 
 `RemuxOptions` chooses the tracks (at most one video track and any number of audio tracks) and how
 long segments last. Segments start at keyframes. Without a choice of tracks you get the first video
-track and all audio tracks that MP4 can hold. `Remuxer.mime` and `Remuxer.codecs` give the strings
-that browsers and playlists ask for. Whether a certain browser plays a codec is not checked.
+track and all audio tracks that MP4 can hold. `Remuxer.mime` gives the string for
+`MediaSource.isTypeSupported` and `addSourceBuffer`, and `Remuxer.codecs` the one for HLS playlists.
+Whether a certain browser plays a codec is not checked. Browsers play only one audio track at a time,
+so choose one track for them.
 
 ## Codecs
 
@@ -194,8 +198,13 @@ ffmpeg:
   same decoded pictures, the right duration, segments that play on their own, and the HLS playlist
 - randomly damaged and cut off copies, with a time limit and a memory limit
 
-This was run on Linux x86-64 with Blood 0.0.20. It has not been tested on other systems, in browsers
-or with files from real cameras and disc rips.
+`node scripts/browsers.mjs TOOL BROWSER FILE...` plays the segments of files in a headless Firefox or
+Chromium through Media Source Extensions, last segment first. `TOOL` is `.cache/out/tools`, which
+`check.sh` builds.
+
+This was run on Linux x86-64 with Blood 0.0.20, Firefox and Chromium, and by hand with the eight
+[Matroska test files](https://github.com/ietf-wg-cellar/matroska-test-files). It has not been tested on
+other systems, in Safari, or with files from real cameras and disc rips.
 
 ## License
 

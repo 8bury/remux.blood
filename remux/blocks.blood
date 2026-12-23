@@ -33,7 +33,7 @@ priv fn next_block(mut c: Clusters, m: Matroska, mut r: Reader) -> Option<Block>
         if r.at >= m.end { break }
         let start = r.at
         let .Some(e) = read_element(mut r) else {
-            c.truncated = true
+            if recover(mut c, mut r, start, m.end) { continue }
             break
         }
         if e.id == CLUSTER {
@@ -43,13 +43,9 @@ priv fn next_block(mut c: Clusters, m: Matroska, mut r: Reader) -> Option<Block>
         }
         // Another file or segment follows, as in joined recordings.
         if e.id == EBML || e.id == SEGMENT { break }
-        if e.size == OPEN_ENDED {
-            c.truncated = true
-            break
-        }
         let end = element_end(e)
-        if end > m.end {
-            c.truncated = true
+        if e.size == OPEN_ENDED || end > m.end || !in_cluster(e.id) && !in_place(mut r, end, m.end) {
+            if recover(mut c, mut r, start, m.end) { continue }
             break
         }
         let found: Option<Block> = .None
@@ -73,6 +69,32 @@ priv fn next_block(mut c: Clusters, m: Matroska, mut r: Reader) -> Option<Block>
     }
     c.ended = true
     .None
+}
+
+priv fn in_cluster(id: u64) -> bool {
+    match id {
+        0xe7 | 0xa3 | 0xa0 | 0xa7 | 0xab | 0xaf | 0x5854 => true,
+        _ => is_top_level(id),
+    }
+}
+
+// Whether an element with an unknown id is a real one: something known, or the end, follows it.
+// Damaged bytes often look like an element too, but one that ends at a random place.
+priv fn in_place(mut r: Reader, end: u64, limit: u64) -> bool needs { Source } {
+    if end >= limit { return end == limit }
+    let back = r.at
+    r.at = end
+    let next = read_vint(mut r, true)
+    r.at = back
+    next is .Some(id) && (in_cluster(id) || id == EBML || id == SEGMENT)
+}
+
+// Goes on at the next cluster after damage. It only ever looks ahead, so the file is searched once.
+priv fn recover(mut c: Clusters, mut r: Reader, from: u64, limit: u64) -> bool needs { Source } {
+    c.truncated = true
+    let found = find_ahead(mut r, from + 1, limit, true)
+    if found is .Some(at) { r.at = at }
+    found.is_some()
 }
 
 priv fn read_block(m: Matroska, c: Clusters, mut r: Reader, start: u64, end: u64, simple: bool) -> Option<Block> needs { Source } {

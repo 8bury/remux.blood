@@ -43,6 +43,25 @@ def muxable(source, track):
     return track["codec"] in MUXABLE
 
 
+def sample_counts(part):
+    """How many packets of each track a segment has, from its `tfhd` and `trun` boxes."""
+    counts = collections.Counter()
+
+    def walk(at, end, track):
+        while at < end:
+            size, kind = int.from_bytes(part[at:at + 4], "big"), part[at + 4:at + 8]
+            if kind in (b"moof", b"traf"):
+                walk(at + 8, at + size, track)
+            elif kind == b"tfhd":
+                track = int.from_bytes(part[at + 12:at + 16], "big") - 1
+            elif kind == b"trun":
+                counts[track] += int.from_bytes(part[at + 12:at + 16], "big")
+            at += size
+
+    walk(0, len(part), None)
+    return counts
+
+
 def check(tool, folder, path, source, wanted, seconds):
     bad = []
     shutil.rmtree(folder, ignore_errors=True)
@@ -103,6 +122,19 @@ def check(tool, folder, path, source, wanted, seconds):
         ends = [p["dts"] + p["duration"] for p in theirs]
         if t["kind"] == "Audio" and any(abs((b - a) * base) > 2 * own + base for a, b in zip(ends, decoded[1:])):
             bad.append(f"{name}: packets do not follow each other")
+        if t["kind"] == "Video" and ours[0]["dts"] is None:
+            # A picture that runs into the next segment makes Firefox drop pictures there.
+            at = 0
+            stop = None
+            for i, part in enumerate(parts):
+                count = sample_counts(part)[number]
+                mine = theirs[at:at + count]
+                at += count
+                if not mine:
+                    continue
+                if stop is not None and min(p["pts"] for p in mine) < stop:
+                    bad.append(f"{name}: segment {i} starts before the last picture ends")
+                stop = max(p["pts"] + p["duration"] for p in mine)
     for a, slack in offsets[1:]:
         if abs(a - offsets[0][0]) > slack + offsets[0][1]:
             bad.append(f"tracks moved apart by {float(a - offsets[0][0]):.6f} s")

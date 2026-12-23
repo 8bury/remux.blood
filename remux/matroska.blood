@@ -8,6 +8,8 @@ priv const CUES: u64 = 0x1c53bb6b
 priv const CHAPTERS: u64 = 0x1043a770
 priv const TAGS: u64 = 0x1254c367
 priv const ATTACHMENTS: u64 = 0x1941a469
+priv const VOID: u64 = 0xec
+priv const CRC: u64 = 0xbf
 priv const SIMPLE_TAG: u64 = 0x67c8
 priv const CHAPTER_ATOM: u64 = 0xb6
 
@@ -18,6 +20,8 @@ priv const MAX_CUES: u64 = 1_000_000
 priv const MAX_TRACKS: u64 = 256
 priv const MAX_ITEMS: u64 = 10_000
 priv const MAX_DEPTH: u64 = 8
+// How far to look for the next header after damage before the first cluster.
+priv const MAX_JUNK: u64 = 4 * 1024 * 1024
 
 // A cue: the raw time of a block, and where its cluster starts.
 @derive(Copy)
@@ -70,12 +74,53 @@ priv fn note(mut found: Positions, id: u64, at: u64) {
     }
 }
 
+priv fn is_top_level(id: u64) -> bool {
+    match id {
+        SEEK_HEAD | INFO | TRACKS | CLUSTER | CUES | CHAPTERS | TAGS | ATTACHMENTS | VOID | CRC => true,
+        _ => false,
+    }
+}
+
+// The next place that looks like a cluster, or like any large top-level element.
+priv fn find_ahead(mut r: Reader, from: u64, limit: u64, only_cluster: bool) -> Option<u64> needs { Source } {
+    r.at = from
+    let seen: u64 = 0
+    while r.at < limit {
+        let next = read_byte(mut r)?
+        seen = (seen << 8 | next.to_u64()) & 0xffff_ffff
+        if r.at < from + 4 || seen != CLUSTER && (only_cluster || seen < 0x1000_0000 || !is_top_level(seen)) { continue }
+        let after = r.at
+        let at = after - 4
+        let real = false
+        if read_vint(mut r, false) is .Some(size) {
+            if seen != CLUSTER {
+                real = size <= limit - std.num.min(r.at, limit)
+            } else if read_vint(mut r, true) is .Some(child) {
+                // A cluster starts with its time, or with a checksum or padding before it.
+                real = child == 0xe7 || child == CRC || child == VOID
+            }
+        }
+        if real { return .Some(at) }
+        r.at = after
+    }
+    .None
+}
+
 priv fn scan_top(mut r: Reader, start: u64, end: u64) -> Positions needs { Source } {
     let found = Positions {}
     let listed = Positions {}
     r.at = start
     for _ in 0..MAX_TOP_ELEMENTS {
-        let .Some(e) = read_child(mut r, end) else { break }
+        let from = r.at
+        if from >= end { break }
+        let child = read_child(mut r, end)
+        let good = child is .Some(e) && (is_top_level(e.id) || element_end(e) < end && in_place(mut r, element_end(e), end))
+        if !good {
+            let .Some(at) = find_ahead(mut r, from + 1, std.num.min(end, from.saturating_add(MAX_JUNK)), false) else { break }
+            r.at = at
+            continue
+        }
+        let .Some(e) = child else { break }
         if e.id == SEEK_HEAD {
             if e.size <= MAX_HEADER_BYTES { read_seek_head(mut r, element_end(e), start, mut listed) }
         } else {

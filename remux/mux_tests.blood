@@ -22,6 +22,27 @@ test "reordered pictures get increasing decode times" {
     assert longest_wait([9000, 18000, 12000, 15000]) == 3000
 }
 
+test "the MIME type names the codec of every track" {
+    let mp3 = MuxTrack { kind: .Audio, codec: .Mp3, timescale: 48_000, sample_rate: 48_000, channels: 2 }
+    let m = Muxer.new([picture_config(), sound_config(), sound_config(), move mp3], 0.0)?
+    assert m.mime() == "video/mp4; codecs=\"avc1.42001e, mp4a.40.2, mp4a.40.2, mp3\""
+    assert m.codecs() == "avc1.42001e, mp4a.40.2, mp4a.6b"
+}
+
+test "the last picture shown ends where its duration says" {
+    // Shown in the order 0, 2, 3, 1, with times that were rounded.
+    let shown: [i64; 4] = [0, 8970, 3000, 6000]
+    let given: Vec<Packet> = [Packet { track: 0, pts: shown[i], duration: .Some(2950), key: i == 0, data: [1] } for i in 0..4u64]
+    let run = track_run(picture_config(), 0, given, [0, 1, 2, 3])?
+    let decoded = run.base.to_i64()
+    for i in 0..4u64 {
+        let piece = run.pieces[i]
+        if i == 1 { assert piece.duration <= 2950 }
+        assert decoded + piece.shift.to_i64() == shown[i] + 6000
+        decoded += piece.duration.to_i64()
+    }
+}
+
 test "packets from an application come back out of the file as they went in" {
     let m = Muxer.new([picture_config(), sound_config()], 0.0)?
     assert m.mime() == "video/mp4; codecs=\"avc1.42001e, mp4a.40.2\""
