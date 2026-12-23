@@ -50,6 +50,21 @@ priv fn offset_of(rows: [u32]) -> i64 {
     edit_offset(bytes, Part { kind: 0, from: 0, to: bytes.len() }, 1000, 12_800)
 }
 
+priv fn cut(rows: [u32], shown: Vec<i64>) -> bool {
+    let bytes = boxed("edts", [table("elst", [0], rows, 3)])
+    let samples: Vec<Sample> = [Sample { at: 0, dts: at, shift: 0, size: 1, duration: 512, key: true } for at in shown]
+    is_edited(bytes, Part { kind: 0, from: 0, to: bytes.len() }, 1000, 12_800, samples)
+}
+
+test "an edit list that does more than move the track is reported" {
+    let whole: Vec<i64> = [0, 512, 1024]
+    assert !cut([], whole) && !cut([120, 0, 0x10000], whole) && !cut([0, 0, 0x10000], whole)
+    assert !cut([500, 0xffffffff, 0x10000, 120, 1024, 0x10000], [6400, 6912, 7424])
+    // The first or last packets are hidden, two parts are played, or at another speed.
+    assert cut([120, 512, 0x10000], [-512, 0, 512]) && cut([80, 0, 0x10000], whole)
+    assert cut([40, 0, 0x10000, 40, 0, 0x10000], whole) && cut([120, 0, 0x20000], whole)
+}
+
 test "the first edit moves the track" {
     // Half a second of nothing, then the track from tick 1024 on.
     assert offset_of([500, 0xffffffff, 0x10000, 2000, 1024, 0x10000]) == 6400 - 1024

@@ -75,6 +75,10 @@ pub struct Track {
     pub default: bool = false
     pub forced: bool = false
     pub enabled: bool = true
+    /// An MP4 edit list hides, repeats or speeds up part of the track, which is also how encoder
+    /// delay is hidden. Packet times follow only the start of the first edit, and all packets are
+    /// given. Always false in Matroska, and in tracks whose packets are all in fragments.
+    pub edited: bool = false
     pub width: u32 = 0
     pub height: u32 = 0
     /// The shape the picture should be shown in. Only the proportion matters.

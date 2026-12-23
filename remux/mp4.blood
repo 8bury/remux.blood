@@ -264,6 +264,7 @@ priv fn read_trak(bytes: [u8], trak: Part, index: u64, movie: u64, mut budget: u
     if entry is .Some(found) { read_entry(bytes, found, entries.from + 8, mut track) }
     let own = Mp4Track { offset: edit_offset(bytes, trak, movie, rate), samples: [] }
     read_samples(bytes, stbl, track, mut own, mut budget)?
+    track.edited = is_edited(bytes, trak, movie, rate, own.samples)
     .Some((track, own))
 }
 
@@ -299,6 +300,38 @@ priv fn edit_offset(bytes: [u8], trak: Part, movie: u64, rate: u64) -> i64 {
         return clamp_time(delay.to_i64() - clamp_time(start))
     }
     0
+}
+
+// Whether the edit list does more than put the whole track somewhere on the timeline.
+priv fn is_edited(bytes: [u8], trak: Part, movie: u64, rate: u64, samples: Vec<Sample>) -> bool {
+    let .Some(edts) = find_part(bytes, trak, "edts") else { return false }
+    let .Some(list) = find_part(bytes, edts, "elst") else { return false }
+    let wide = list.to > list.from && bytes[list.from] == 1
+    let size: u64 = if wide { 8 } else { 4 }
+    let rows = rows_of(bytes, .Some(list), 4, size * 2 + 4)
+    let wait: u64 = 0
+    let played: Option<u64> = .None
+    for i in 0..rows.count {
+        let length = cell(bytes, rows, i, 0, size)
+        // A negative start is an empty edit, which only delays what follows.
+        if cell(bytes, rows, i, size, size) >> (size * 8 - 1) == 1 {
+            if played.is_some() { return true }
+            wait = wait.saturating_add(length)
+            continue
+        }
+        if played.is_some() || cell(bytes, rows, i, size * 2, 4) != 0x10000 { return true }
+        played = .Some(length)
+    }
+    let .Some(length) = played else { return false }
+    let first = std.i64.MAX
+    let last = std.i64.MIN
+    for s in samples {
+        first = std.num.min(first, s.dts + s.shift.to_i64())
+        last = std.num.max(last, s.dts + s.shift.to_i64())
+    }
+    if samples.is_empty() || movie == 0 { return false }
+    let begin = scale(wait, rate, movie).to_i64()
+    first != begin || length > 0 && last >= begin + scale(length, rate, movie).to_i64()
 }
 
 priv fn read_samples(bytes: [u8], stbl: Part, track: Track, mut own: Mp4Track, mut budget: u64) fails { Error } {

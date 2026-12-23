@@ -196,7 +196,7 @@ Even a bloodhound loses the trail sometimes. Not supported:
 - subtitles, chapters, tags and attachments in the output
 - more than one video track in one `Remuxer` (use `Muxer` for that)
 - Matroska tracks with encryption, or with bzlib or LZO compression (zlib and header stripping work)
-- MP4 edit lists beyond the start of the first edit, and chapters and tags in MP4
+- MP4 edit lists beyond the start of the first edit (`Track.edited` tells when there is more), and chapters and tags in MP4
 - MP4 tracks that switch between several sample entries: they are read, but not remuxed
 - E-AC-3 with dependent substreams (more than 5.1 channels) from Matroska to MP4
 - HDR mastering metadata, WebVTT cue settings, and all but the default edition of chapters
