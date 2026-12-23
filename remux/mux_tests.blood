@@ -22,6 +22,18 @@ test "reordered pictures get increasing decode times" {
     assert longest_wait([9000, 18000, 12000, 15000]) == 3000
 }
 
+test "missing setup data is worked out from a packet" {
+    let track = MuxTrack { kind: .Video, codec: .Vp9, timescale: 1000, width: 320, height: 180 }
+    assert (try Muxer.new([track.clone()], 0.0)) is .Err(.BadCodecConfig { .. })
+    track.learn([0x01])
+    assert track.codec_private.is_empty()
+    track.learn([0x82, 0x49, 0x83, 0x42, 0x00])
+    assert Muxer.new([track.clone()], 0.0)?.mime().starts_with("video/mp4; codecs=\"vp09.00.")
+    let before = track.codec_private.clone()
+    track.learn([0x01])
+    assert track.codec_private == before
+}
+
 test "the MIME type names the codec of every track" {
     let mp3 = MuxTrack { kind: .Audio, codec: .Mp3, timescale: 48_000, sample_rate: 48_000, channels: 2 }
     let m = Muxer.new([picture_config(), sound_config(), sound_config(), move mp3], 0.0)?

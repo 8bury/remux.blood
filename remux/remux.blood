@@ -278,14 +278,7 @@ priv fn survey_matroska(media: Media, mut routes: Vec<Route>, mut tracks: Vec<Mu
 
 // Learns from a track's first packet what the header did not say.
 priv fn meet(own: MkvTrack, mut route: Route, mut track: MuxTrack, packet: Packet) {
-    if track.codec_private.is_empty() {
-        track.codec_private = match track.codec {
-            .Ac3 => ac3_config(packet.data) ?? [],
-            .Eac3 => eac3_config(packet.data) ?? [],
-            .Vp9 => vp9_private(packet.data, track.width, track.height) ?? [],
-            _ => [],
-        }
-    }
+    track.learn(packet.data)
     let first = route.base.convert(packet.pts, route.out)
     // The encoder delay is known more exactly than the rounded time of the packet.
     if packet.pts + own.delay == 0 { first = -NANOS.convert(own.delay_ns, route.out) }

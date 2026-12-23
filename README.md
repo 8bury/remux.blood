@@ -148,6 +148,8 @@ let first = muxer.fragment(1, packets)?      // [remux.Packet], times in 1/90000
   AudioSpecificConfig, an `OpusHead` and so on.
 - H.264 and HEVC packets must have length prefixes, not Annex B start codes. AAC packets must be
   raw, without ADTS headers. The muxer does not check this.
+- VP9, AC-3 and E-AC-3 from Matroska usually have no `codec_private`. `track.learn(first_packet.data)`
+  works it out.
 - With B-frames, either set `dts` on every packet, or set `reorder` and `lead`.
 
 ### Remuxing (the transfusion)

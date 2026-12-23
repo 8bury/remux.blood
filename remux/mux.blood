@@ -57,6 +57,19 @@ pub fn MuxTrack.of(t: Track) -> MuxTrack {
     }
 }
 
+/// Works out a missing `codec_private` from the first packet of the track. AC-3, E-AC-3 and VP9
+/// tracks from Matroska often have none, and MP4 needs one. Other tracks are left as they are.
+/// [[Remuxer]] does this by itself.
+pub fn MuxTrack.learn(mut t: MuxTrack, packet: [u8]) {
+    if !t.codec_private.is_empty() { return }
+    t.codec_private = match t.codec {
+        .Ac3 => ac3_config(packet) ?? [],
+        .Eac3 => eac3_config(packet) ?? [],
+        .Vp9 => vp9_private(packet, t.width, t.height) ?? [],
+        _ => [],
+    }
+}
+
 /// Writes fragmented MP4: one init segment and any number of media fragments. It keeps nothing
 /// between calls, so fragments can be made in any order.
 pub struct Muxer {
@@ -92,7 +105,7 @@ priv fn only_tracks(m: Muxer, kept: Vec<u64>) -> Muxer {
 }
 
 /// Whether [[Muxer]] can write this track to MP4, as far as its header tells. AC-3 and E-AC-3
-/// tracks from Matroska still need `codec_private`, which [[Remuxer]] works out from a packet.
+/// tracks from Matroska still need `codec_private`: see [[MuxTrack.learn]].
 pub fn Track.can_mux(t: Track) -> bool {
     match (try track_entry(MuxTrack.of(t), t.index)) {
         .Ok(_) => true,
