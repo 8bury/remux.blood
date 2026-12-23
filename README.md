@@ -1,16 +1,40 @@
-# remux.blood
+<p align="center">
+  <img src="assets/logo.svg" alt="remux.blood" width="840">
+</p>
 
-Read, write and convert media files in pure [Blood](https://github.com/anomalyco/blood), without
-decoding them. It has no dependencies outside `std` and no FFI.
+<p align="center">
+  <b>Blood transfusions for video files.</b><br>
+  Reads, writes and converts MKV, WebM, MP4 and MOV in pure
+  <a href="https://github.com/anomalyco/blood">Blood</a>. Nothing is decoded, no quality is lost,
+  and the patient usually survives.
+</p>
 
-- **Demux** Matroska, WebM, MP4 and MOV (fragmented or not) through one interface: tracks, packets,
-  seeking, and from Matroska also chapters, tags and attachments.
-- **Mux** packets from any source into fragmented MP4.
-- **Remux** a file into fragmented MP4 segments, any of which can be made on its own, with an HLS
-  playlist if you want one.
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#use">Use</a> ·
+  <a href="#codecs">Codecs</a> ·
+  <a href="#limits">Limits</a> ·
+  <a href="#tests">Tests</a>
+</p>
 
-> **Status: pre-alpha.** Blood itself is pre-alpha, and this package was written for Blood 0.0.20.
-> Names may still change.
+---
+
+A video file is a bag. Inside are the video, the sound and the subtitles, already compressed. Often
+the contents are fine and only the bag is wrong: a browser will not take an MKV, but it will happily
+take the same video from an MP4. So this library moves the blood to another bag and leaves every cell
+as it was.
+
+- 🩸 **Demux (draw blood):** Matroska, WebM, MP4 and MOV, fragmented or not, through one interface.
+  You get tracks, packets and seeking, and from Matroska also chapters, tags and attachments.
+- 💉 **Mux (inject):** packets from any source into fragmented MP4.
+- 🏥 **Remux (transfuse):** a whole file into fragmented MP4 segments, any of which can be made on its
+  own, with an HLS playlist if you want one.
+
+It is 100% pure Blood: no FFI, and no dependencies outside `std`. We tested for foreign bodies.
+
+> [!WARNING]
+> **Pre-alpha.** Blood itself is pre-alpha, and this package was written for Blood 0.0.20. Names may
+> still change. Living on the bleeding edge involves some bleeding.
 
 ## Install
 
@@ -34,11 +58,12 @@ Package {
 }
 ```
 
-`remux` needs no capabilities. `remux.file` is a small optional package that reads files from disk.
+`remux` needs no capabilities: it cannot touch your disk or your network, so it has a clean blood
+test. `remux.file` is a small optional package that reads files from disk.
 
 ## Use
 
-This program lists the tracks of a file, then writes it as one fragmented MP4 file:
+A complete transfusion. This program lists the tracks of a file, then writes it as one fragmented MP4 file:
 
 ```blood
 namespace app
@@ -81,13 +106,13 @@ files do not have to fit in memory:
 blood run examples.main -- input.mkv output.mp4
 ```
 
-### Where the bytes come from
+### Where the bytes come from (finding a vein)
 
 Everything that reads needs the service `remux.Source`, which has two functions: `size` and `read`.
 `remux.file.OnDisk(path)` and `remux.Source.Memory(bytes)` are ready to use. Write your own layer to
 read from anywhere else, such as HTTP range requests.
 
-### Demuxing
+### Demuxing (drawing blood)
 
 `remux.open()` returns a `Media` with the container, duration, tracks, chapters, tags and
 attachments. Every track is listed, also when its codec is unknown.
@@ -103,11 +128,12 @@ while packets.next(media)? is .Some(packet) {
 
 Times are integers that count `Track.time_base`. Use `time_base.seconds(pts)` for seconds and
 `time_base.convert(pts, other)` for another time base. Matroska does not store decode times, so
-there `dts` is `.None`. After damage in a
-Matroska file, reading goes on at the next cluster. `packets.truncated()` tells whether the file
-ended early or something was damaged.
+there `dts` is `.None`.
 
-### Muxing your own packets
+A wounded Matroska file does not bleed out: after damage, reading goes on at the next cluster.
+`packets.truncated()` tells whether the file ended early or something was damaged.
+
+### Muxing your own packets (bring your own blood)
 
 ```blood
 let video = remux.MuxTrack {
@@ -124,7 +150,7 @@ let first = muxer.fragment(1, packets)?      // [remux.Packet], times in 1/90000
   raw, without ADTS headers. The muxer does not check this.
 - With B-frames, either set `dts` on every packet, or set `reorder` and `lead`.
 
-### Remuxing
+### Remuxing (the transfusion)
 
 `RemuxOptions` chooses the tracks (at most one video track and any number of audio tracks) and how
 long segments last. Segments start at keyframes. Without a choice of tracks you get the first video
@@ -134,6 +160,8 @@ Whether a certain browser plays a codec is not checked. Browsers play only one a
 so choose one track for them.
 
 ## Codecs
+
+Check the blood type before you start:
 
 | Codec | Read | Write to MP4 |
 | --- | --- | --- |
@@ -145,12 +173,13 @@ so choose one track for them.
 | SRT, ASS, WebVTT, `tx3g`, PGS, VobSub | yes | no |
 | anything else | yes, as `Codec.Other` | no |
 
-"Read" means you get the packets and the setup data. Nothing is ever decoded. A track that cannot be
+"Read" means you get the packets and the setup data. Nothing is ever decoded: this is a
+blood bank, not a surgeon. A track that cannot be
 written fails with a typed error when you select it, and only then.
 
 ## Limits
 
-Not supported:
+Even a bloodhound loses the trail sometimes. Not supported:
 
 - decoding, encoding, encryption, networking, and writing MP4 that is not fragmented
 - subtitles, chapters, tags and attachments in the output
@@ -168,8 +197,8 @@ Good to know:
   stored later than that are left out.
 - Audio in Matroska often has times rounded to milliseconds. The remuxer puts it back on exact times.
 
-Files are not trusted. A damaged or hostile file gives a typed error or ends early. These limits keep
-memory bounded, and going over one is an error or cuts the list short:
+Files are strangers, and strangers get screened. A damaged or hostile file gives a typed error or ends early. These limits keep
+memory from hemorrhaging, and going over one is an error or cuts the list short:
 
 | | |
 | --- | --- |
@@ -185,9 +214,11 @@ memory bounded, and going over one is an error or cuts the list short:
 
 ## Tests
 
+We take blood work seriously.
+
 ```sh
-blood test                  # unit tests
-bash scripts/check.sh       # everything, also needs Python 3 and ffmpeg
+blood test                  # unit tests (yes, that is really the command)
+bash scripts/check.sh       # the full panel, also needs Python 3 and ffmpeg
 ```
 
 `check.sh` makes 51 short synthetic clips with ffmpeg and compares the results with ffprobe and
@@ -196,7 +227,7 @@ ffmpeg:
 - tracks, times, keyframes and packet hashes of every clip, and seeking in every track
 - remuxes with several choices of tracks and segment lengths: the same packets at the same times, the
   same decoded pictures, the right duration, segments that play on their own, and the HLS playlist
-- randomly damaged and cut off copies, with a time limit and a memory limit
+- thousands of randomly stabbed and cut off copies, with a time limit and a memory limit
 
 `node scripts/browsers.mjs TOOL BROWSER FILE...` plays the segments of files in a headless Firefox or
 Chromium through Media Source Extensions, last segment first. `TOOL` is `.cache/out/tools`, which
@@ -208,4 +239,4 @@ other systems, in Safari, or with files from real cameras and disc rips.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Type O negative: it goes with almost anything. Donate freely.
