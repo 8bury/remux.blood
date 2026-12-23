@@ -324,6 +324,26 @@ test "damaged files are refused" {
     }
 }
 
+test "some of the tracks can be taken from a remuxer" {
+    let entries = video_entry()
+    entries.push_bytes(sound_track())
+    let blocks = cluster(1000, [simple_block(2, 0, true, [1]), simple_block(2, 500, true, [2]), simple_block(1, 500, true, [3]), simple_block(2, 521, true, [4])])
+    provide { Source.Memory(matroska([element(TRACKS, entries), move blocks])) } {
+        let r = Remuxer.new(open()?, RemuxOptions { start_at_video: true })?
+        assert r.mime_of([1])?.starts_with("audio/mp4") && r.mime_of([0])? == "video/mp4; codecs=\"avc1.42001e\""
+        assert (try r.init_of([7])) is .Err(.NoSuchTrack { track }) && track == 7
+        assert (try r.init_of([])) is .Err(.NoTracks)
+        assert (try r.segment_of(0, [1, 1])) is .Err(.InvalidOption { .. })
+        assert (try r.segment_of(9, [1])) is .Err(.NoSuchSegment { .. })
+        let sound = r.init_of([1])?
+        sound.push_bytes(r.segment_of(0, [1])?)
+        provide { Source.Memory(move sound) } {
+            let (count, _) = count_packets()?
+            assert count == 2
+        }
+    }
+}
+
 priv fn count_packets() -> (u64, bool) needs { Source } fails { Error } {
     let media = open()?
     let p = media.packets()

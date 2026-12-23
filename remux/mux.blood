@@ -81,6 +81,16 @@ pub fn Muxer.new(move tracks: Vec<MuxTrack>, duration: f64) -> Muxer fails { Err
     Muxer { tracks: move tracks, entries: move entries, names: move names, duration }
 }
 
+// The same muxer with only these of its tracks.
+priv fn only_tracks(m: Muxer, kept: Vec<u64>) -> Muxer {
+    Muxer {
+        tracks: [m.tracks[i].clone() for i in kept],
+        entries: [m.entries[i].clone() for i in kept],
+        names: [m.names[i].clone() for i in kept],
+        duration: m.duration,
+    }
+}
+
 /// Whether [[Muxer]] can write this track to MP4, as far as its header tells. AC-3 and E-AC-3
 /// tracks from Matroska still need `codec_private`, which [[Remuxer]] works out from a packet.
 pub fn Track.can_mux(t: Track) -> bool {

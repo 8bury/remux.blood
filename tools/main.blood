@@ -62,16 +62,17 @@ priv fn run(verb: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, remux.
         "remux" => {
             let tracks: Vec<u64> = []
             if args[3] != "-" { for part in args[3].split(",") { tracks.push(std.num.parse_u64(part) ?? 0) } }
-            write_all(move media, args[2], move tracks, std.num.parse_f64(args[4]) ?? 4.0)?
+            write_all(move media, args[2], move tracks, std.num.parse_f64(args[4]) ?? 4.0, args.len() > 5 && args[5] == "video")?
         }
+        "parts" => write_parts(move media, args[2])?,
         "seek" => seek_everywhere(media)?,
         "exercise" => exercise(move media)?,
         _ => {}
     }
 }
 
-priv fn write_all(move media: remux.Media, folder: str, move tracks: Vec<u64>, seconds: f64) needs { std.sys.Stdio, std.sys.Fs, remux.Source } fails { std.sys.IoError, remux.Error } {
-    let r = remux.Remuxer.new(move media, remux.RemuxOptions { tracks: move tracks, target_duration: seconds })?
+priv fn write_all(move media: remux.Media, folder: str, move tracks: Vec<u64>, seconds: f64, at_video: bool) needs { std.sys.Stdio, std.sys.Fs, remux.Source } fails { std.sys.IoError, remux.Error } {
+    let r = remux.Remuxer.new(move media, remux.RemuxOptions { tracks: move tracks, target_duration: seconds, start_at_video: at_video })?
     std.sys.Fs.write("$folder/init.mp4", r.init())?
     let segments = r.segments()
     // Last first, so that a segment which depends on an earlier call would show.
@@ -105,6 +106,33 @@ priv fn seek_everywhere(media: remux.Media) needs { std.sys.Stdio, remux.Source 
         }
     }
     say("done")?
+}
+
+// Writes the file with each sound on its own, and each track alone, all from one remuxer.
+priv fn write_parts(move media: remux.Media, folder: str) needs { std.sys.Stdio, std.sys.Fs, remux.Source } fails { std.sys.IoError, remux.Error } {
+    let videos: Vec<u64> = [t.index for t in media.tracks if t.kind is .Video]
+    let r = remux.Remuxer.new(move media, remux.RemuxOptions { target_duration: 2.0 })?
+    let choices: Vec<Vec<u64>> = []
+    for track in r.tracks() {
+        choices.push([track])
+        for other in r.tracks() { if videos.contains(track) && !videos.contains(other) { choices.push([track, other]) } }
+    }
+    for choice in choices {
+        let name = std.text.join([("$i") for i in choice], "-")
+        let bytes = r.init_of(choice)?
+        for i in 0..r.segments().len() {
+            match (try r.segment_of(i, choice)) {
+                .Ok(segment) => bytes.push_bytes(segment),
+                .Err(.EmptyFragment) => {}
+                .Err(e) => fail e.clone(),
+            }
+        }
+        std.sys.Fs.write("$folder/$name.mp4", bytes)?
+        say("{\"name\":\"$name\",\"tracks\":${std.json.encode(choice)},\"mime\":${std.json.encode(r.mime_of(choice)?)}}")?
+    }
+    let whole = r.init()
+    for i in 0..r.segments().len() { whole.push_bytes(r.segment(i)?) }
+    std.sys.Fs.write("$folder/all.mp4", whole)?
 }
 
 // Everything the library can do with a file, for damaged ones. Errors are fine, crashes are not.

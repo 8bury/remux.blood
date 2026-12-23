@@ -157,7 +157,18 @@ long segments last. Segments start at keyframes. Without a choice of tracks you 
 track and all audio tracks that MP4 can hold. `Remuxer.mime` gives the string for
 `MediaSource.isTypeSupported` and `addSourceBuffer`, and `Remuxer.codecs` the one for HLS playlists.
 Whether a certain browser plays a codec is not checked. Browsers play only one audio track at a time,
-so choose one track for them.
+so give them one:
+
+```blood
+let page = remuxer.init_of([0, 2])?          // the video and the second sound
+let part = remuxer.segment_of(7, [0, 2])?    // the same times and segments as for [0, 1]
+```
+
+The segments are the same whatever tracks are taken, so a player can change its sound at any segment
+without losing its place.
+
+The output starts with the earliest track. If the picture comes much later than the sound, browsers
+wait at the start: `start_at_video` begins with the first picture instead and drops the sound before it.
 
 ## Codecs
 
@@ -227,6 +238,7 @@ ffmpeg:
 - tracks, times, keyframes and packet hashes of every clip, and seeking in every track
 - remuxes with several choices of tracks and segment lengths: the same packets at the same times, the
   same decoded pictures, the right duration, segments that play on their own, and the HLS playlist
+- files with only some of the tracks, and files that start at the first picture
 - thousands of randomly stabbed and cut off copies, with a time limit and a memory limit
 
 `node scripts/browsers.mjs TOOL BROWSER FILE...` plays the segments of files in a headless Firefox or

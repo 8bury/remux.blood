@@ -9,6 +9,9 @@ pub struct RemuxOptions {
     /// Segments last at least this many seconds and end at the next keyframe. Zero starts a
     /// segment at every keyframe.
     pub target_duration: f64 = 4.0
+    /// Starts the output at the first keyframe of the video, and leaves out the sound before it. By
+    /// default the output starts with the earliest track, and browsers wait for a late picture.
+    pub start_at_video: bool = false
     /// A segment with more packet data than this is refused. It has to fit in memory.
     pub max_segment_bytes: u64 = 536_870_912
 }
@@ -48,6 +51,7 @@ pub struct Remuxer {
     priv spots: Vec<Spot>
     priv segments: Vec<Segment>
     priv limit: u64
+    priv trimmed: bool
 }
 
 // What is learned by reading the packets of a Matroska file from the start.
@@ -84,7 +88,15 @@ pub fn Remuxer.new(move media: Media, options: RemuxOptions) -> Remuxer needs { 
         survey_matroska(media, mut routes, mut tracks, guide, target)?
     }
     if found.spots.is_empty() { fail .NoKeyframes { track: chosen[guide] } }
+    let trimmed = options.start_at_video && tracks[guide].kind is .Video
     let origin = start_of(routes)
+    if trimmed {
+        origin = std.num.max(routes[guide].base.convert(found.spots[0].at, NANOS), 0)
+        for i in 0..routes.len() {
+            let least = NANOS.convert(origin - TRIM_LEAD, routes[i].out)
+            if i != guide && routes[i].first is .Some(first) { routes[i].first = .Some(std.num.max(first, least)) }
+        }
+    }
     for i in 0..routes.len() {
         let route = routes[i].out
         routes[i].origin = NANOS.convert(origin, route)
@@ -125,8 +137,12 @@ pub fn Remuxer.new(move media: Media, options: RemuxOptions) -> Remuxer needs { 
         spots: move spots,
         segments: move segments,
         limit: options.max_segment_bytes,
+        trimmed,
     }
 }
+
+// Sound from just before the first picture is kept, so that decoders are ready in time.
+priv const TRIM_LEAD: i64 = 100_000_000
 
 // The muxer counts tracks from zero. Errors should name the track of the source instead.
 priv fn source_track(e: Error, chosen: Vec<u64>) -> Error {
@@ -291,6 +307,31 @@ pub fn Remuxer.duration(r: Remuxer) -> f64 {
     last.start + last.duration
 }
 
+/// The init segment for only some of the tracks of this remuxer, by `Track.index`, in this order.
+/// Use it with [[Remuxer.segment_of]] to offer several sounds of which a player takes one: the times
+/// and segments stay the same whatever is chosen, so a player can change tracks at any segment.
+pub fn Remuxer.init_of(r: Remuxer, tracks: [u64]) -> Vec<u8> fails { Error } { only_tracks(r.muxer, routes_of(r, tracks)?).init() }
+
+/// One segment with only some of the tracks. See [[Remuxer.init_of]].
+pub fn Remuxer.segment_of(r: Remuxer, index: u64, tracks: [u64]) -> Vec<u8> needs { Source } fails { Error } {
+    let kept = routes_of(r, tracks)?
+    make_segment(r, index, kept, only_tracks(r.muxer, kept))?
+}
+
+/// The MIME type of the output with only some of the tracks. See [[Muxer.mime]].
+pub fn Remuxer.mime_of(r: Remuxer, tracks: [u64]) -> str fails { Error } { only_tracks(r.muxer, routes_of(r, tracks)?).mime() }
+
+priv fn routes_of(r: Remuxer, tracks: [u64]) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    for track in tracks {
+        let .Some(at) = r.routes.find_index({ route => route.source == track }) else { fail .NoSuchTrack { track } }
+        if out.contains(at) { fail .InvalidOption { reason: "track $track is listed twice" } }
+        out.push(at)
+    }
+    if out.is_empty() { fail .NoTracks }
+    out
+}
+
 /// See [[Muxer.mime]].
 pub fn Remuxer.mime(r: Remuxer) -> str { r.muxer.mime() }
 
@@ -301,13 +342,20 @@ pub fn Remuxer.init(r: Remuxer) -> Vec<u8> { r.muxer.init() }
 
 /// Makes one segment. The [[Source]] must be the same file the `Media` was opened from.
 pub fn Remuxer.segment(r: Remuxer, index: u64) -> Vec<u8> needs { Source } fails { Error } {
+    let all: Vec<u64> = [i for i in 0..r.routes.len()]
+    make_segment(r, index, all, r.muxer)?
+}
+
+// A segment with the routes `kept`, which are the tracks of `muxer` in this order.
+priv fn make_segment(r: Remuxer, index: u64, kept: Vec<u64>, muxer: Muxer) -> Vec<u8> needs { Source } fails { Error } {
     if index >= r.segments.len() { fail .NoSuchSegment { segment: index } }
-    let (packets, stop) = collect(r, index)?
+    let (packets, stop) = collect(r, index, kept)?
     if packets.is_empty() { fail .EmptyFragment }
     let end = NANOS.ticks(r.segments[index].start + r.segments[index].duration)
-    for i in 0..r.routes.len() { retime(r, i, end, if i == r.guide { stop } else { .None }, mut packets) }
-    let chosen = r.tracks()
-    r.muxer.fragment(index.to_u32() + 1, packets) catch { e => fail source_track(e, chosen) }
+    for i in kept { retime(r, i, end, if i == r.guide { stop } else { .None }, mut packets) }
+    for n in 0..packets.len() { packets[n].track = kept.find_index({ i => i == packets[n].track }) ?? 0 }
+    let chosen: Vec<u64> = [r.routes[i].source for i in kept]
+    muxer.fragment(index.to_u32() + 1, packets) catch { e => fail source_track(e, chosen) }
 }
 
 // Tracks are not perfectly interleaved in the file. A segment is looked for from the start of the
@@ -317,16 +365,19 @@ priv const MAX_SEGMENT_PACKETS: u64 = 1_000_000
 
 // The packets of a segment with their source times, and with `track` counting routes. Also the time
 // of the first picture shown after it. That can be one stored behind the next keyframe (open GOP).
-priv fn collect(r: Remuxer, index: u64) -> (Vec<Packet>, Option<i64>) needs { Source } fails { Error } {
+priv fn collect(r: Remuxer, index: u64, kept: Vec<u64>) -> (Vec<Packet>, Option<i64>) needs { Source } fails { Error } {
     let guide = r.routes[r.guide].source
     let start: Option<i64> = if index > 0 { .Some(r.spots[index].at) } else { .None }
     let end: Option<i64> = if index + 1 < r.spots.len() { .Some(r.spots[index + 1].at) } else { .None }
-    let p = r.media.packets_of(r.tracks())?
+    let sources: Vec<u64> = [r.routes[i].source for i in kept]
+    let p = r.media.packets_of(sources)?
     let from = nanos_of(r.media, guide, start ?? -MAX_TIME)
+    if index == 0 && r.trimmed { from = nanos_of(r.media, guide, r.spots[0].at) - TRIM_LEAD }
     let to = nanos_of(r.media, guide, end ?? MAX_TIME)
     if r.media.container is .Mp4 {
-        for route in r.routes {
-            p.next_sample[route.source] = first_sample(r.media, route.source, from, route.source == guide)
+        for i in kept {
+            let route = r.routes[i].source
+            p.next_sample[route] = first_sample(r.media, route, from, i == r.guide)
         }
     } else {
         if index > 0 {
@@ -340,7 +391,7 @@ priv fn collect(r: Remuxer, index: u64) -> (Vec<Packet>, Option<i64>) needs { So
             p.clusters.limit = std.num.max(at + r.media.mkv.tracks[guide].delay + slack, 0).to_u64()
         }
     }
-    let done: Vec<bool> = [false for _ in r.routes]
+    let done: Vec<bool> = [!kept.contains(i) for i in 0..r.routes.len()]
     let out: Vec<Packet> = []
     let total: u64 = 0
     let stop: Option<i64> = .None

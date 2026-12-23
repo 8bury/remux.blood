@@ -21,6 +21,7 @@ mkv=$!
 python3 scripts/remux.py $tool .cache/work/mp4 .cache/clips/*.{webm,mp4,mov,m4a} &
 wait $!
 wait $mkv
+python3 scripts/parts.py $tool .cache/work/parts "${clips[@]}"
 python3 scripts/damage.py $tool .cache/work/damage "${DAMAGED:-2000}" "${SEED:-$RANDOM}" "${clips[@]}"
 
 .cache/out/convert .cache/clips/h264-aac.mkv .cache/work/converted.mp4
