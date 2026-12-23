@@ -148,6 +148,7 @@ priv fn load_block(track: Track, own: MkvTrack, b: Block, mut r: Reader, mut c: 
         c.truncated = true
         return
     }
+    let whole = b.lacing == 0 && !own.zlib && own.strip.is_empty()
     let sizes: Vec<u64> = [body.len()]
     let at: u64 = 0
     if b.lacing != 0 {
@@ -168,7 +169,9 @@ priv fn load_block(track: Track, own: MkvTrack, b: Block, mut r: Reader, mut c: 
             return
         }
         let data: Vec<u8> = []
-        if own.zlib {
+        if whole {
+            data = move std.mem.take(mut body)
+        } else if own.zlib {
             let .Some(plain) = inflate(body[at..at + size]) else {
                 c.truncated = true
                 at += size
