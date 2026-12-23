@@ -1,0 +1,474 @@
+namespace remux
+
+priv const MAX_MOOV_BYTES: u64 = 128 * 1024 * 1024
+priv const MAX_SAMPLES: u64 = 8_000_000
+priv const MAX_BOXES: u64 = 1_000_000
+
+// A box inside a buffer: its type and where its contents are.
+@derive(Copy)
+priv struct Part {
+    kind: u32
+    from: u64
+    to: u64
+}
+
+priv fn fourcc(kind: str) -> u32 { big_endian(kind).to_u32() }
+
+priv fn part_at(bytes: [u8], at: u64, end: u64) -> Option<Part> {
+    if at >= end || end - at < 8 { return .None }
+    let size = big_endian(bytes[at..at + 4])
+    let kind = big_endian(bytes[at + 4..at + 8]).to_u32()
+    let from = at + 8
+    if size == 1 {
+        if end - at < 16 { return .None }
+        size = big_endian(bytes[at + 8..at + 16])
+        from += 8
+    } else if size == 0 {
+        size = end - at
+    }
+    if size < from - at || size > end - at { return .None }
+    .Some(Part { kind, from, to: at + size })
+}
+
+priv fn find_part(bytes: [u8], inside: Part, kind: str) -> Option<Part> {
+    let at = inside.from
+    let wanted = fourcc(kind)
+    while part_at(bytes, at, inside.to) is .Some(part) {
+        if part.kind == wanted { return .Some(part) }
+        at = part.to
+    }
+    .None
+}
+
+// Fixed-size rows inside a box: `count` of them, `width` bytes each.
+@derive(Copy)
+priv struct Rows {
+    from: u64
+    count: u64
+    width: u64
+}
+
+// Rows that start `skip` bytes into the box, after a 32-bit count. Damage is an empty table.
+priv fn rows_of(bytes: [u8], part: Option<Part>, skip: u64, width: u64) -> Rows {
+    let none = Rows { from: 0, count: 0, width }
+    let .Some(own) = part else { return none }
+    if own.to - own.from < skip + 4 { return none }
+    let count = big_endian(bytes[own.from + skip..own.from + skip + 4])
+    let from = own.from + skip + 4
+    Rows { from, count: std.num.min(count, (own.to - from) / width), width }
+}
+
+priv fn cell(bytes: [u8], rows: Rows, row: u64, at: u64, size: u64) -> u64 {
+    let from = rows.from + row * rows.width + at
+    big_endian(bytes[from..from + size])
+}
+
+priv fn number_at(bytes: [u8], part: Part, at: u64, size: u64) -> Option<u64> {
+    if part.to - part.from < at + size { return .None }
+    .Some(big_endian(bytes[part.from + at..part.from + at + size]))
+}
+
+// A full box where version 1 has 64-bit times: the number at `narrow` or, there, at `wide`.
+priv fn versioned(bytes: [u8], part: Part, narrow: u64, wide: u64, wide_size: u64) -> Option<u64> {
+    if number_at(bytes, part, 0, 1)? == 1 { number_at(bytes, part, wide, wide_size) } else { number_at(bytes, part, narrow, 4) }
+}
+
+@derive(Copy)
+priv struct Sample {
+    at: u64
+    dts: i64
+    shift: i32
+    size: u32
+    duration: u32
+    key: bool
+}
+
+priv struct Mp4Track {
+    // Added to stored decode times to get times on the presentation timeline.
+    offset: i64
+    samples: Vec<Sample>
+    // Samples that use a second sample entry, which this package does not expose.
+    mixed: bool = false
+    // Defaults for fragments, from `trex`.
+    duration: u32 = 0
+    size: u32 = 0
+    flags: u32 = 0
+    end: i64 = 0
+}
+
+@derive(Copy)
+priv struct TopBox {
+    kind: u32
+    at: u64
+    body: u64
+    end: u64
+}
+
+priv fn top_box(mut r: Reader, at: u64) -> Option<TopBox> needs { Source } {
+    r.at = at
+    let size = read_uint(mut r, 4)?
+    let kind = read_uint(mut r, 4)?.to_u32()
+    if size == 1 { size = read_uint(mut r, 8)? }
+    if size == 0 { size = r.size - at }
+    if size < r.at - at { return .None }
+    .Some(TopBox { kind, at, body: r.at, end: at.saturating_add(size) })
+}
+
+priv fn known_top(kind: u32) -> bool {
+    for name in ["ftyp", "moov", "mdat", "free", "skip", "wide", "pnot", "styp", "sidx", "moof", "uuid", "emsg"] {
+        if kind == fourcc(name) { return true }
+    }
+    false
+}
+
+priv fn open_mp4(mut r: Reader) -> Media needs { Source } fails { Error } {
+    let at: u64 = 0
+    let brand = "mov"
+    let moov: Option<Vec<u8>> = .None
+    let pieces: Vec<TopBox> = []
+    for _ in 0..MAX_BOXES {
+        if at >= r.size { break }
+        let .Some(b) = top_box(mut r, at) else { break }
+        if b.kind == fourcc("ftyp") {
+            if read_bytes(mut r, 4) is .Some(name) { brand = text_of(name.clone()) }
+        } else if b.kind == fourcc("moov") && moov.is_none() {
+            if b.end - b.body > MAX_MOOV_BYTES { fail .LimitExceeded { what: "the moov box is too large" } }
+            moov = read_bytes(mut r, b.end - b.body)
+            check_reader(r)?
+            if moov.is_none() { fail .Malformed { what: "the moov box is cut off" } }
+        } else if b.kind == fourcc("moof") {
+            pieces.push(b)
+        }
+        at = b.end
+    }
+    check_reader(r)?
+    let .Some(bytes) = moov else { fail .Malformed { what: "no moov box" } }
+    let whole = Part { kind: 0, from: 0, to: bytes.len() }
+    let movie: u64 = 0
+    let length: u64 = 0
+    if find_part(bytes, whole, "mvhd") is .Some(mvhd) {
+        movie = versioned(bytes, mvhd, 12, 20, 4) ?? 0
+        length = versioned(bytes, mvhd, 16, 24, 8) ?? 0
+        if length == 0xffffffff || length == std.u64.MAX { length = 0 }
+    }
+    let mvex = find_part(bytes, whole, "mvex")
+    let has_mehd = false
+    if mvex is .Some(inside) && find_part(bytes, inside, "mehd") is .Some(mehd) {
+        has_mehd = (versioned(bytes, mehd, 4, 4, 8) ?? 0) > 0
+        length = std.num.max(length, versioned(bytes, mehd, 4, 4, 8) ?? 0)
+    }
+    let tracks: Vec<Track> = []
+    let own: Vec<Mp4Track> = []
+    let budget = std.num.min(MAX_SAMPLES, r.size)
+    let from = whole.from
+    while part_at(bytes, from, whole.to) is .Some(trak) {
+        from = trak.to
+        if trak.kind != fourcc("trak") { continue }
+        if tracks.len() >= MAX_TRACKS { fail .LimitExceeded { what: "more than $MAX_TRACKS tracks" } }
+        let .Some((track, found)) = read_trak(bytes, trak, tracks.len(), movie, mut budget)? else { continue }
+        tracks.push(move track)
+        own.push(move found)
+    }
+    if mvex is .Some(inside) { read_trex(bytes, inside, tracks, mut own) }
+    let spent: u64 = 0
+    for piece in pieces {
+        let size = piece.end - piece.at
+        spent = spent.saturating_add(size)
+        if spent > MAX_MOOV_BYTES { fail .LimitExceeded { what: "too many bytes of fragment headers" } }
+        r.at = piece.at
+        let .Some(moof) = read_bytes(mut r, size) else { break }
+        read_moof(moof, piece, tracks, mut own, mut budget)?
+    }
+    check_reader(r)?
+    // The movie header of a fragmented file covers only what comes before the fragments.
+    if !pieces.is_empty() && !has_mehd { length = 0 }
+    let duration = if movie > 0 && length > 0 { length.to_f64() / movie.to_f64() } else { 0.0 }
+    if duration == 0.0 {
+        for i in 0..own.len() { duration = duration.max(tracks[i].time_base.seconds(track_end(own[i]))) }
+    }
+    Media {
+        container: .Mp4,
+        format: brand.trim(),
+        title: .None,
+        muxing_app: .None,
+        writing_app: .None,
+        duration: if duration > 0.0 { .Some(duration) } else { .None },
+        fragmented: mvex.is_some(),
+        tracks: move tracks,
+        chapters: [],
+        tags: [],
+        attachments: [],
+        mkv: Matroska { start: 0, end: 0, first_cluster: 0, tracks: [], cues: [] },
+        mp4: move own,
+    }
+}
+
+priv fn track_end(t: Mp4Track) -> i64 {
+    let end: i64 = 0
+    let from = t.samples.len().saturating_sub(64)
+    for i in from..t.samples.len() {
+        let s = t.samples[i]
+        end = std.num.max(end, s.dts + s.shift.to_i64() + s.duration.to_i64())
+    }
+    end
+}
+
+priv fn read_trak(bytes: [u8], trak: Part, index: u64, movie: u64, mut budget: u64) -> Option<(Track, Mp4Track)> fails { Error } {
+    let mdia = find_part(bytes, trak, "mdia")?
+    let mdhd = find_part(bytes, mdia, "mdhd")?
+    let rate = versioned(bytes, mdhd, 12, 20, 4)?
+    if rate == 0 { return .None }
+    let stbl = find_part(bytes, find_part(bytes, mdia, "minf")?, "stbl")?
+    let tkhd = find_part(bytes, trak, "tkhd")
+    let handler: Vec<u8> = []
+    if find_part(bytes, mdia, "hdlr") is .Some(hdlr) && hdlr.to - hdlr.from >= 12 {
+        handler.push_bytes(bytes[hdlr.from + 8..hdlr.from + 12])
+    }
+    let kind: TrackKind = match text_of(move handler) {
+        "vide" => .Video,
+        "soun" => .Audio,
+        "text" | "sbtl" | "subt" | "subp" | "clcp" => .Subtitle,
+        _ => .Other,
+    }
+    let track = Track {
+        index,
+        id: 0,
+        kind,
+        codec: .Other,
+        codec_id: "",
+        // Always 1 / the media timescale, not reduced, so MP4 output can keep the exact times.
+        time_base: TimeBase { num: 1, den: rate.to_u32() },
+        language: packed_language(number_at(bytes, mdhd, if bytes[mdhd.from] == 1 { 32 } else { 20 }, 2) ?? 0),
+    }
+    if tkhd is .Some(head) {
+        let flags = number_at(bytes, head, 0, 4) ?? 0
+        track.enabled = flags & 1 != 0
+        track.default = track.enabled
+        track.id = versioned(bytes, head, 12, 20, 4) ?? 0
+        if kind is .Video {
+            let at: u64 = if bytes[head.from] == 1 { 88 } else { 76 }
+            track.display_width = ((number_at(bytes, head, at, 4) ?? 0) >> 16).to_u32()
+            track.display_height = ((number_at(bytes, head, at + 4, 4) ?? 0) >> 16).to_u32()
+        }
+    }
+    if find_part(bytes, mdia, "elng") is .Some(elng) && elng.to - elng.from > 4 {
+        let tag = text_of(bytes[elng.from + 4..elng.to].to_vec())
+        if !tag.is_empty() && tag.len() <= 64 { track.language = move tag }
+    }
+    if find_part(bytes, trak, "udta") is .Some(udta) && find_part(bytes, udta, "name") is .Some(name) {
+        let title = text_of(bytes[name.from..name.to].to_vec())
+        if !title.is_empty() { track.title = .Some(move title) }
+    }
+    let entries = find_part(bytes, stbl, "stsd")?
+    let entry = part_at(bytes, entries.from + 8, entries.to)
+    if entry is .Some(found) { read_entry(bytes, found, entries.from + 8, mut track) }
+    let own = Mp4Track { offset: edit_offset(bytes, trak, movie, rate), samples: [] }
+    read_samples(bytes, stbl, track, mut own, mut budget)?
+    .Some((track, own))
+}
+
+priv fn packed_language(code: u64) -> str {
+    let out: Vec<u8> = []
+    for shift in [10u64, 5, 0] {
+        let letter = (code >> shift & 31).to_u8()
+        if letter == 0 || letter > 26 { return "und" }
+        out.push(letter + 0x60)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// What to add to decode times so that the first edit starts at its place on the movie timeline.
+// Later edits, which cut or repeat material, are not applied.
+priv fn edit_offset(bytes: [u8], trak: Part, movie: u64, rate: u64) -> i64 {
+    let .Some(edts) = find_part(bytes, trak, "edts") else { return 0 }
+    let elst = find_part(bytes, edts, "elst")
+    let .Some(list) = elst else { return 0 }
+    let wide = list.to > list.from && bytes[list.from] == 1
+    let size: u64 = if wide { 8 } else { 4 }
+    let rows = rows_of(bytes, elst, 4, size * 2 + 4)
+    let wait: u64 = 0
+    for i in 0..rows.count {
+        let length = cell(bytes, rows, i, 0, size)
+        let raw = cell(bytes, rows, i, size, size)
+        let start = if wide { raw.to_i64() } else { raw.to_u32().to_i32().to_i64() }
+        if start < 0 {
+            wait = wait.saturating_add(length)
+            continue
+        }
+        let delay = if movie == 0 { 0 } else { scale(wait, rate, movie) }
+        return clamp_time(delay.to_i64() - clamp_time(start))
+    }
+    0
+}
+
+priv fn read_samples(bytes: [u8], stbl: Part, track: Track, mut own: Mp4Track, mut budget: u64) fails { Error } {
+    let constant: u64 = 0
+    let width: u64 = 32
+    let sizes = Rows { from: 0, count: 0, width: 4 }
+    if find_part(bytes, stbl, "stsz") is .Some(stsz) {
+        constant = number_at(bytes, stsz, 4, 4) ?? 0
+        sizes = rows_of(bytes, .Some(stsz), 8, 4)
+        if constant != 0 { sizes.count = number_at(bytes, stsz, 8, 4) ?? 0 }
+    } else if find_part(bytes, stbl, "stz2") is .Some(stz2) {
+        width = number_at(bytes, stz2, 7, 1) ?? 0
+        if width != 4 && width != 8 && width != 16 { return }
+        let count = number_at(bytes, stz2, 8, 4) ?? 0
+        let room = (stz2.to - stz2.from).saturating_sub(12) * 8 / width
+        sizes = Rows { from: stz2.from + 12, count: std.num.min(count, room), width: 0 }
+    }
+    let far = find_part(bytes, stbl, "co64")
+    let chunk_size: u64 = if far.is_some() { 8 } else { 4 }
+    let chunks = rows_of(bytes, if far.is_some() { far } else { find_part(bytes, stbl, "stco") }, 4, chunk_size)
+    let spans = rows_of(bytes, find_part(bytes, stbl, "stsc"), 4, 12)
+    let times = rows_of(bytes, find_part(bytes, stbl, "stts"), 4, 8)
+    let shifts = rows_of(bytes, find_part(bytes, stbl, "ctts"), 4, 8)
+    let stss = find_part(bytes, stbl, "stss")
+    let keys = rows_of(bytes, stss, 4, 4)
+    // Uncompressed sound is stored as one sample per moment. Packets of 1024 are handier.
+    let group: u64 = 1
+    if track.codec is .Pcm && constant != 0 && times.count == 1 {
+        group = 1024
+        let real = track.channels.to_u64() * ((track.bit_depth.to_u64() + 7) / 8)
+        if constant == 1 && real > 0 { constant = real }
+    }
+    let index: u64 = 0
+    let span: u64 = 0
+    let dts = own.offset
+    let time_row: u64 = 0
+    let time_left: u64 = if times.count > 0 { cell(bytes, times, 0, 0, 4) } else { 0 }
+    let shift_row: u64 = 0
+    let shift_left: u64 = if shifts.count > 0 { cell(bytes, shifts, 0, 0, 4) } else { 0 }
+    let key_row: u64 = 0
+    for chunk in 0..chunks.count {
+        if index >= sizes.count || spans.count == 0 { break }
+        while span + 1 < spans.count && cell(bytes, spans, span + 1, 0, 4) <= chunk + 1 { span += 1 }
+        let left = std.num.min(cell(bytes, spans, span, 4, 4), sizes.count - index)
+        if cell(bytes, spans, span, 8, 4) != 1 { own.mixed = true }
+        let at = cell(bytes, chunks, chunk, 0, chunk_size)
+        while left > 0 {
+            if budget == 0 { fail .LimitExceeded { what: "more samples than the file can hold" } }
+            budget -= 1
+            let taken = std.num.min(group, left)
+            left -= taken
+            let size = if constant != 0 {
+                std.num.min(constant * taken, 0xffffffff)
+            } else if sizes.width == 0 {
+                bits(bytes[sizes.from..], index * width, width)
+            } else {
+                cell(bytes, sizes, index, 0, 4)
+            }
+            while time_left == 0 && time_row + 1 < times.count {
+                time_row += 1
+                time_left = cell(bytes, times, time_row, 0, 4)
+            }
+            let step = if times.count > 0 { cell(bytes, times, time_row, 4, 4) } else { 0 }
+            time_left = time_left.saturating_sub(taken)
+            let shift: i32 = 0
+            while shift_left == 0 && shift_row + 1 < shifts.count {
+                shift_row += 1
+                shift_left = cell(bytes, shifts, shift_row, 0, 4)
+            }
+            if shift_left > 0 {
+                shift = cell(bytes, shifts, shift_row, 4, 4).to_u32().to_i32()
+                shift_left -= 1
+            }
+            while key_row < keys.count && cell(bytes, keys, key_row, 0, 4) < index + 1 { key_row += 1 }
+            let key = stss.is_none() || key_row < keys.count && cell(bytes, keys, key_row, 0, 4) == index + 1
+            let duration = narrow(step * taken)
+            own.samples.push(Sample { at, dts, shift, size: size.to_u32(), duration, key })
+            at = at.saturating_add(size)
+            dts = clamp_time(dts + duration.to_i64())
+            index += taken
+        }
+    }
+    own.end = dts
+}
+
+priv fn read_trex(bytes: [u8], mvex: Part, tracks: Vec<Track>, mut own: Vec<Mp4Track>) {
+    let at = mvex.from
+    while part_at(bytes, at, mvex.to) is .Some(trex) {
+        at = trex.to
+        if trex.kind != fourcc("trex") || trex.to - trex.from < 24 { continue }
+        let id = number_at(bytes, trex, 4, 4) ?? 0
+        let .Some(i) = tracks.find_index({ t => t.id == id }) else { continue }
+        own[i].duration = narrow(number_at(bytes, trex, 12, 4) ?? 0)
+        own[i].size = narrow(number_at(bytes, trex, 16, 4) ?? 0)
+        own[i].flags = narrow(number_at(bytes, trex, 20, 4) ?? 0)
+    }
+}
+
+// Takes the next `size` bytes of a box and moves on.
+priv fn take(bytes: [u8], part: Part, mut at: u64, size: u64) -> Option<u64> {
+    let value = number_at(bytes, part, at, size)?
+    at += size
+    .Some(value)
+}
+
+priv fn read_moof(bytes: [u8], place: TopBox, tracks: Vec<Track>, mut own: Vec<Mp4Track>, mut budget: u64) fails { Error } {
+    let inside = Part { kind: 0, from: place.body - place.at, to: bytes.len() }
+    let at = inside.from
+    let running = place.at
+    while part_at(bytes, at, inside.to) is .Some(traf) {
+        at = traf.to
+        if traf.kind != fourcc("traf") { continue }
+        let .Some(tfhd) = find_part(bytes, traf, "tfhd") else { continue }
+        let flags = number_at(bytes, tfhd, 0, 4) ?? 0
+        let id = number_at(bytes, tfhd, 4, 4) ?? 0
+        let .Some(i) = tracks.find_index({ t => t.id == id }) else { continue }
+        let pos: u64 = 8
+        let base = if flags & 0x20000 != 0 { place.at } else { running }
+        if flags & 1 != 0 { base = take(bytes, tfhd, mut pos, 8) ?? base }
+        if flags & 2 != 0 && (take(bytes, tfhd, mut pos, 4) ?? 1) != 1 { own[i].mixed = true }
+        let duration = own[i].duration
+        let size = own[i].size
+        let usual = own[i].flags
+        if flags & 8 != 0 { duration = narrow(take(bytes, tfhd, mut pos, 4) ?? 0) }
+        if flags & 16 != 0 { size = narrow(take(bytes, tfhd, mut pos, 4) ?? 0) }
+        if flags & 32 != 0 { usual = narrow(take(bytes, tfhd, mut pos, 4) ?? 0) }
+        let dts = own[i].end
+        if find_part(bytes, traf, "tfdt") is .Some(tfdt) && versioned(bytes, tfdt, 4, 4, 8) is .Some(stored) {
+            dts = clamp_time(std.num.min(stored, MAX_TIME.to_u64()).to_i64() + own[i].offset)
+        }
+        running = base
+        let inner = traf.from
+        while part_at(bytes, inner, traf.to) is .Some(trun) {
+            inner = trun.to
+            if trun.kind != fourcc("trun") { continue }
+            let own_flags = number_at(bytes, trun, 0, 4) ?? 0
+            let count = number_at(bytes, trun, 4, 4) ?? 0
+            let cursor: u64 = 8
+            if own_flags & 1 != 0 {
+                let offset = (take(bytes, trun, mut cursor, 4) ?? 0).to_u32().to_i32().to_i64()
+                let from = std.num.min(base, MAX_TIME.to_u64()).to_i64() + offset
+                running = std.num.max(from, 0).to_u64()
+            }
+            let first: Option<u32> = .None
+            if own_flags & 4 != 0 { first = .Some(narrow(take(bytes, trun, mut cursor, 4) ?? 0)) }
+            for n in 0..count {
+                let s = Sample { at: running, dts, shift: 0, size, duration, key: false }
+                let marks = if n == 0 && first is .Some(own_first) { own_first } else { usual }
+                let whole = true
+                if own_flags & 0x100 != 0 {
+                    if take(bytes, trun, mut cursor, 4) is .Some(v) { s.duration = v.to_u32() } else { whole = false }
+                }
+                if own_flags & 0x200 != 0 {
+                    if take(bytes, trun, mut cursor, 4) is .Some(v) { s.size = v.to_u32() } else { whole = false }
+                }
+                if own_flags & 0x400 != 0 {
+                    if take(bytes, trun, mut cursor, 4) is .Some(v) { marks = v.to_u32() } else { whole = false }
+                }
+                if own_flags & 0x800 != 0 {
+                    if take(bytes, trun, mut cursor, 4) is .Some(v) { s.shift = v.to_u32().to_i32() } else { whole = false }
+                }
+                if !whole { break }
+                if budget == 0 { fail .LimitExceeded { what: "more samples than the file can hold" } }
+                budget -= 1
+                s.key = marks & 0x10000 == 0
+                running = running.saturating_add(s.size.to_u64())
+                dts = clamp_time(dts + s.duration.to_i64())
+                own[i].samples.push(s)
+            }
+        }
+        own[i].end = dts
+    }
+}

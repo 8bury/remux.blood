@@ -1,0 +1,167 @@
+namespace tools
+
+// The program behind scripts/check.py. It prints what the library finds in a form Python can read.
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn signed(value: Option<i64>) -> str {
+    match value {
+        .Some(v) => "$v",
+        .None => "null",
+    }
+}
+
+priv fn optional(value: Option<u64>) -> str {
+    match value {
+        .Some(v) => "$v",
+        .None => "null",
+    }
+}
+
+priv fn list_tracks(media: remux.Media) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let length = media.duration ?? 0.0
+    say("{\"what\":\"media\",\"container\":\"${media.container}\",\"format\":${std.json.encode(media.format)},\"title\":${std.json.encode(media.title ?? "")},\"duration\":$length,\"fragmented\":${media.fragmented}}")?
+    for t in media.tracks {
+        say("{\"what\":\"track\",\"index\":${t.index},\"id\":${t.id},\"kind\":\"${t.kind}\",\"codec\":\"${t.codec}\",\"codec_id\":${std.json.encode(t.codec_id)},\"private\":\"${std.enc.hex_str(t.codec_private)}\",\"num\":${t.time_base.num},\"den\":${t.time_base.den},\"language\":${std.json.encode(t.language)},\"title\":${std.json.encode(t.title ?? "")},\"default\":${t.default},\"forced\":${t.forced},\"width\":${t.width},\"height\":${t.height},\"display_width\":${t.display_width},\"display_height\":${t.display_height},\"rate\":${t.sample_rate},\"channels\":${t.channels},\"bits\":${t.bit_depth}}")?
+    }
+    for c in media.chapters {
+        say("{\"what\":\"chapter\",\"start\":${c.start_ns},\"end\":${optional(c.end_ns)},\"depth\":${c.depth},\"title\":${std.json.encode(c.title)},\"language\":${std.json.encode(c.language)}}")?
+    }
+    for t in media.tags {
+        say("{\"what\":\"tag\",\"target\":${std.json.encode("${t.target}")},\"name\":${std.json.encode(t.name)},\"value\":${std.json.encode(t.value)}}")?
+    }
+}
+
+priv fn list_packets(media: remux.Media) needs { std.sys.Stdio, remux.Source } fails { std.sys.IoError, remux.Error } {
+    let p = media.packets()
+    while p.next(media)? is .Some(packet) {
+        say("{\"what\":\"packet\",\"track\":${packet.track},\"pts\":${packet.pts},\"dts\":${signed(packet.dts)},\"duration\":${optional(packet.duration)},\"key\":${packet.key},\"size\":${packet.data.len()},\"hash\":\"${std.enc.hex_str(std.crypto.sha256(packet.data))}\"}")?
+    }
+    say("{\"what\":\"end\",\"truncated\":${p.truncated()}}")?
+}
+
+priv fn list_attachments(media: remux.Media) needs { std.sys.Stdio, remux.Source } fails { std.sys.IoError, remux.Error } {
+    for i in 0..media.attachments.len() {
+        let bytes = media.attachment(i)?
+        let a = media.attachments[i].clone()
+        say("{\"what\":\"attachment\",\"name\":${std.json.encode(a.name)},\"mime\":${std.json.encode(a.mime)},\"size\":${bytes.len()},\"hash\":\"${std.enc.hex_str(std.crypto.sha256(bytes))}\"}")?
+    }
+}
+
+priv fn run(verb: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, remux.Source } fails { std.sys.IoError, remux.Error } {
+    let media = remux.open()?
+    match verb {
+        "dump" => {
+            list_tracks(media)?
+            list_attachments(media)?
+            list_packets(media)?
+        }
+        // remux FILE FOLDER TRACKS SECONDS, where TRACKS is like 0,2 or -
+        "remux" => {
+            let tracks: Vec<u64> = []
+            if args[3] != "-" { for part in args[3].split(",") { tracks.push(std.num.parse_u64(part) ?? 0) } }
+            write_all(move media, args[2], move tracks, std.num.parse_f64(args[4]) ?? 4.0)?
+        }
+        "seek" => seek_everywhere(media)?,
+        "exercise" => exercise(move media)?,
+        _ => {}
+    }
+}
+
+priv fn write_all(move media: remux.Media, folder: str, move tracks: Vec<u64>, seconds: f64) needs { std.sys.Stdio, std.sys.Fs, remux.Source } fails { std.sys.IoError, remux.Error } {
+    let r = remux.Remuxer.new(move media, remux.RemuxOptions { tracks: move tracks, target_duration: seconds })?
+    std.sys.Fs.write("$folder/init.mp4", r.init())?
+    let segments = r.segments()
+    // Last first, so that a segment which depends on an earlier call would show.
+    for n in 0..segments.len() {
+        let i = segments.len() - 1 - n
+        std.sys.Fs.write("$folder/segment-$i.m4s", r.segment(i)?)?
+    }
+    std.sys.write_text("$folder/index.m3u8", r.playlist(remux.PlaylistOptions {})?)?
+    say("{\"mime\":${std.json.encode(r.mime())},\"tracks\":${std.json.encode(r.tracks())},\"segments\":${segments.len()},\"duration\":${r.duration()}}")?
+}
+
+// Seeks each track to moments between its keyframes, before the first and after the last.
+priv fn seek_everywhere(media: remux.Media) needs { std.sys.Stdio, remux.Source } fails { std.sys.IoError, remux.Error } {
+    for track in media.tracks {
+        let keys = media.keyframes(track.index)?
+        if keys.is_empty() { continue }
+        let all = media.packets()
+        let one = media.packets_of([track.index])?
+        let step = std.num.max(keys.len() / 8, 1)
+        for i in 0..keys.len() {
+            if i % step != 0 && i + 1 != keys.len() { continue }
+            for at in [keys[i], keys[i] + 1, keys[i] - 1, keys[i] + 100_000_000] {
+                let expected = keys[0]
+                for key in keys { if key <= at { expected = key } }
+                let found = one.seek(media, track.index, at)?
+                let whole = all.seek(media, track.index, at)?
+                let first = one.next(media)?
+                let good = found == expected && whole == expected && first is .Some(p) && p.pts == expected && p.key
+                if !good { say("track ${track.index}: seeking $at gave $found, not $expected")? }
+            }
+        }
+    }
+    say("done")?
+}
+
+// Everything the library can do with a file, for damaged ones. Errors are fine, crashes are not.
+priv fn exercise(move media: remux.Media) needs { std.sys.Stdio, remux.Source } fails { std.sys.IoError, remux.Error } {
+    let count: u64 = 0
+    let bytes: u64 = 0
+    let p = media.packets()
+    loop {
+        match (try p.next(media)) {
+            .Ok(.Some(packet)) => {
+                count += 1
+                bytes += packet.data.len()
+            }
+            .Ok(.None) => break,
+            .Err(e) => {
+                say(e.describe())?
+                if !(e is .UnsupportedEncoding { .. }) { break }
+            }
+        }
+    }
+    for track in media.tracks {
+        let _ = track.codec_name()
+        let _ = media.indexed_keyframes(track.index)
+        for at in [-1i64, 3000, std.i64.MAX, std.i64.MIN] { let _ = try p.seek(media, track.index, at) }
+        let _ = try media.keyframes(track.index)
+    }
+    for i in 0..media.attachments.len() { let _ = try media.attachment(i) }
+    say("$count packets, $bytes bytes, ${media.tracks.len()} tracks")?
+    let r = remux.Remuxer.new(move media, remux.RemuxOptions {})?
+    let made = r.init().len()
+    for i in 0..std.num.min(r.segments().len(), 50) {
+        match (try r.segment(i)) {
+            .Ok(segment) => made += segment.len(),
+            .Err(e) => say(e.describe())?,
+        }
+    }
+    let _ = r.playlist(remux.PlaylistOptions {})?
+    say("${r.segments().len()} segments, $made bytes")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        let path = args[1].clone()
+        try {
+            provide { remux.file.OnDisk(path) } { run(args[0], args)? }
+            0
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("$path: $kind")
+                3
+            }
+            e => {
+                std.sys.Stdio.eprintln(e.describe())
+                1
+            }
+        }
+    }
+}

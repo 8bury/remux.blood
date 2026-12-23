@@ -1,0 +1,141 @@
+namespace remux
+
+priv const EBML: u64 = 0x1a45dfa3
+priv const SEGMENT: u64 = 0x18538067
+priv const OPEN_ENDED: u64 = std.u64.MAX
+
+priv const MAX_FIELDS: u64 = 4096
+
+@derive(Copy)
+priv struct Element {
+    id: u64
+    size: u64
+    start: u64
+    body: u64
+}
+
+priv fn element_end(e: Element) -> u64 { e.body.saturating_add(e.size) }
+
+priv fn read_vint(mut r: Reader, keep_marker: bool) -> Option<u64> needs { Source } {
+    let first = read_byte(mut r)?
+    if first == 0 { return .None }
+    let more = first.leading_zeros().to_u64()
+    let mask: u64 = (1u64 << (7 - more)) - 1
+    let value = if keep_marker { first.to_u64() } else { first.to_u64() & mask }
+    let open = !keep_marker && value == mask
+    for _ in 0..more {
+        let next = read_byte(mut r)?
+        value = (value << 8) | next.to_u64()
+        if next != 0xff { open = false }
+    }
+    .Some(if open { OPEN_ENDED } else { value })
+}
+
+priv fn read_element(mut r: Reader) -> Option<Element> needs { Source } {
+    let start = r.at
+    let id = read_vint(mut r, true)?
+    let size = read_vint(mut r, false)?
+    .Some(Element { id, size, start, body: r.at })
+}
+
+// The next child of an element that ends at `end`. A child never reaches past its parent, so
+// nested damage cannot make the same bytes be read again and again.
+priv fn read_child(mut r: Reader, end: u64) -> Option<Element> needs { Source } {
+    if r.at >= end { return .None }
+    let e = read_element(mut r)?
+    if e.body > end { return .None }
+    .Some(Element { size: std.num.min(e.size, end - e.body), ..e })
+}
+
+@derive(Copy)
+priv struct Field {
+    id: u64
+    from: u64
+    to: u64
+}
+
+// The direct children of an element whose body is in memory.
+priv struct Fields {
+    bytes: Vec<u8>
+    list: Vec<Field>
+}
+
+@derive(Copy)
+priv struct Vint {
+    value: u64
+    width: u64
+}
+
+priv fn vint_at(bytes: [u8], at: u64) -> Option<Vint> {
+    if at >= bytes.len() || bytes[at] == 0 { return .None }
+    let width = bytes[at].leading_zeros().to_u64() + 1
+    if width > bytes.len() - at { return .None }
+    let value = bytes[at].to_u64() & ((1u64 << (8 - width)) - 1)
+    for i in 1..width { value = (value << 8) | bytes[at + i].to_u64() }
+    .Some(Vint { value, width })
+}
+
+priv fn parse_fields(move bytes: Vec<u8>) -> Fields {
+    let list: Vec<Field> = []
+    let at: u64 = 0
+    while at < bytes.len() && list.len() < MAX_FIELDS {
+        if bytes[at] < 0x10 {
+            at += 1
+            continue
+        }
+        let .Some(id) = vint_at(bytes, at) else { break }
+        let .Some(size) = vint_at(bytes, at + id.width) else { break }
+        let from = at + id.width + size.width
+        if size.value == (1u64 << (size.width * 7)) - 1 || size.value > bytes.len() - from { break }
+        list.push(Field { id: big_endian(bytes[at..at + id.width]), from, to: from + size.value })
+        at = from + size.value
+    }
+    Fields { bytes: move bytes, list: move list }
+}
+
+priv fn field_body(f: Fields, field: Field) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(f.bytes[field.from..field.to])
+    out
+}
+
+priv fn field_fields(f: Fields, field: Field) -> Fields { parse_fields(field_body(f, field)) }
+
+priv fn field_bytes(f: Fields, id: u64) -> Option<Vec<u8>> {
+    let i = f.list.find_index { field => field.id == id }?
+    .Some(field_body(f, f.list[i]))
+}
+
+// A child with children of its own. Empty when it is missing.
+priv fn field_inner(f: Fields, id: u64) -> Fields { parse_fields(field_bytes(f, id) ?? []) }
+
+priv fn field_uint(f: Fields, id: u64) -> Option<u64> {
+    let i = f.list.find_index { field => field.id == id }?
+    let field = f.list[i]
+    if field.to - field.from > 8 { return .None }
+    .Some(big_endian(f.bytes[field.from..field.to]))
+}
+
+priv fn field_float(f: Fields, id: u64) -> Option<f64> {
+    let data = field_bytes(f, id)?
+    let value = match data.len() {
+        0 => 0.0,
+        4 => std.f32.from_bits(big_endian(data).to_u32()).to_f64(),
+        8 => std.f64.from_bits(big_endian(data)),
+        _ => return .None,
+    }
+    if value.is_finite() { .Some(value) } else { .None }
+}
+
+priv fn text_of(move data: Vec<u8>) -> str {
+    let len = data.find_index { b => b == 0 } ?? data.len()
+    data.truncate(len)
+    std.text.from_utf8_lossy(data)
+}
+
+priv fn field_text(f: Fields, id: u64) -> Option<str> { .Some(text_of(field_bytes(f, id)?)) }
+
+priv fn field_label(f: Fields, id: u64) -> Option<str> {
+    let text = field_text(f, id)?
+    if text.is_empty() { .None } else { .Some(text) }
+}

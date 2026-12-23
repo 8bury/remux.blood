@@ -1,0 +1,292 @@
+namespace remux
+
+/// What a file says about itself. [[open]] reads it, and nothing in it changes afterwards, so one
+/// `Media` can serve any number of [[Packets]] readers.
+pub struct Media {
+    pub container: Container
+    /// `matroska` or `webm`, or the major brand of an MP4 file.
+    pub format: str
+    pub title: Option<str> = .None
+    pub muxing_app: Option<str> = .None
+    pub writing_app: Option<str> = .None
+    /// In seconds, when the file says so or it can be told without reading the packets.
+    pub duration: Option<f64> = .None
+    /// The file is a fragmented MP4.
+    pub fragmented: bool = false
+    /// Every track, including ones with codecs this package does not know.
+    pub tracks: Vec<Track>
+    /// Chapters, tags and attachments are read from Matroska only.
+    pub chapters: Vec<Chapter> = []
+    pub tags: Vec<Tag> = []
+    pub attachments: Vec<Attachment> = []
+    priv mkv: Matroska
+    priv mp4: Vec<Mp4Track>
+}
+
+/// Reads the headers of the file in [[Source]]: Matroska, WebM, MP4 or MOV, told apart by content.
+pub fn open() -> Media needs { Source } fails { Error } {
+    let r = new_reader()
+    let head = read_uint(mut r, 4)
+    check_reader(r)?
+    if head == .Some(EBML) { return open_matroska(mut r)? }
+    let first = top_box(mut r, 0)
+    if first is .Some(b) && known_top(b.kind) { return open_mp4(mut r)? }
+    check_reader(r)?
+    fail .UnknownContainer
+}
+
+/// A position in the packets of a [[Media]]. It holds no more than one block of the file at a time.
+pub struct Packets {
+    priv reader: Reader
+    priv wanted: Vec<bool>
+    priv clusters: Clusters
+    priv ready: std.VecDeque<Packet>
+    // Packets of this track are passed over until a keyframe at this time or later.
+    priv gate: Option<(u64, i64)>
+    priv next_sample: Vec<u64>
+    priv truncated: bool
+}
+
+/// Reads the packets of every track, from the start.
+pub fn Media.packets(m: Media) -> Packets needs { Source } {
+    let wanted: Vec<bool> = [true for _ in m.tracks]
+    packets_from(m, move wanted)
+}
+
+/// Reads only the packets of these tracks. The data of the others is not fetched.
+pub fn Media.packets_of(m: Media, tracks: [u64]) -> Packets needs { Source } fails { Error } {
+    let wanted: Vec<bool> = [false for _ in m.tracks]
+    for index in tracks {
+        if index >= wanted.len() { fail .NoSuchTrack { track: index } }
+        wanted[index] = true
+    }
+    packets_from(m, move wanted)
+}
+
+priv fn packets_from(m: Media, move wanted: Vec<bool>) -> Packets needs { Source } {
+    let p = Packets {
+        reader: new_reader(),
+        wanted: move wanted,
+        clusters: Clusters { cluster: m.mkv.first_cluster },
+        ready: std.VecDeque.new(),
+        gate: .None,
+        next_sample: [0 for _ in m.mp4],
+        truncated: false,
+    }
+    p.reader.at = m.mkv.first_cluster
+    p
+}
+
+/// The next packet in file order (Matroska) or decode order (MP4), or `.None` at the end. Pass the
+/// `Media` the reader came from. A file that is cut off or damaged ends early: see
+/// [[Packets.truncated]].
+pub fn Packets.next(mut p: Packets, m: Media) -> Option<Packet> needs { Source } fails { Error } {
+    if m.container is .Mp4 { return next_mp4(mut p, m)? }
+    loop {
+        if p.ready.pop_front() is .Some(packet) { return .Some(move packet) }
+        let .Some(block) = next_block(mut p.clusters, m.mkv, mut p.reader) else {
+            check_reader(p.reader)?
+            return .None
+        }
+        if !p.wanted[block.track] { continue }
+        if p.gate is .Some((track, at)) && track == block.track {
+            if !block.key || block.pts < at { continue }
+            p.gate = .None
+        }
+        load_block(m.tracks[block.track], m.mkv.tracks[block.track], block, mut p.reader, mut p.clusters, mut p.ready)?
+        check_reader(p.reader)?
+    }
+}
+
+/// Whether packets were lost because the file is cut off or damaged, as far as it has been read.
+pub fn Packets.truncated(p: Packets) -> bool { p.truncated || p.clusters.truncated }
+
+priv fn nanos_of(m: Media, track: u64, ticks: i64) -> i64 { m.tracks[track].time_base.convert(ticks, NANOS) }
+
+priv fn next_mp4(mut p: Packets, m: Media) -> Option<Packet> needs { Source } fails { Error } {
+    loop {
+        let best: Option<u64> = .None
+        let soonest: i64 = 0
+        for i in 0..m.mp4.len() {
+            if !p.wanted[i] || p.next_sample[i] >= m.mp4[i].samples.len() { continue }
+            let when = nanos_of(m, i, m.mp4[i].samples[p.next_sample[i]].dts)
+            if best is .Some(b) {
+                let here = m.mp4[i].samples[p.next_sample[i]].at
+                let there = m.mp4[b].samples[p.next_sample[b]].at
+                if when > soonest || when == soonest && here > there { continue }
+            }
+            best = .Some(i)
+            soonest = when
+        }
+        let i = best?
+        let s = m.mp4[i].samples[p.next_sample[i]]
+        p.next_sample[i] += 1
+        p.reader.at = s.at
+        let body = if s.size.to_u64() > MAX_PACKET { Option<Vec<u8>>.None } else { read_bytes(mut p.reader, s.size.to_u64()) }
+        check_reader(p.reader)?
+        let .Some(data) = body else {
+            p.truncated = true
+            continue
+        }
+        return .Some(Packet {
+            track: i,
+            pts: s.dts + s.shift.to_i64(),
+            dts: .Some(s.dts),
+            duration: if s.duration == 0 { .None } else { .Some(s.duration.to_u64()) },
+            key: s.key,
+            data,
+        })
+    }
+}
+
+/// Moves to the last keyframe of `track` at or before `at` (in ticks of that track), or to its
+/// first one if there is none so early, and returns that keyframe's time. Reading goes on from
+/// there: the other tracks start with their packets around the same place in the file.
+///
+/// A Matroska file is searched from the nearest index entry, or from the start without an index.
+pub fn Packets.seek(mut p: Packets, m: Media, track: u64, at: i64) -> i64 needs { Source } fails { Error } {
+    if track >= m.tracks.len() { fail .NoSuchTrack { track } }
+    p.ready.clear()
+    p.gate = .None
+    if m.container is .Mp4 {
+        let .Some(target) = key_before(m.mp4[track], at) else { fail .NoKeyframes { track } }
+        let s = m.mp4[track].samples[target]
+        let found = s.dts + s.shift.to_i64()
+        let moment = nanos_of(m, track, found)
+        for i in 0..m.mp4.len() {
+            p.next_sample[i] = if i == track { target } else { key_before(m.mp4[i], NANOS.convert(moment, m.tracks[i].time_base)) ?? 0 }
+        }
+        return found
+    }
+    let from = m.mkv.first_cluster
+    let newest: u64 = 0
+    for cue in m.mkv.cues {
+        if clamp_time(cue.time.to_i64()) <= at && cue.time >= newest && cue.time <= MAX_TIME.to_u64() {
+            newest = cue.time
+            from = cue.cluster
+        }
+    }
+    let found = search(mut p, m, track, at, from)
+    if found.is_none() || found is .Some(b) && b.pts > at { found = search(mut p, m, track, at, m.mkv.first_cluster) }
+    check_reader(p.reader)?
+    let .Some(block) = found else { fail .NoKeyframes { track } }
+    p.clusters = Clusters { cluster: block.cluster, time: block.cluster_time }
+    p.reader.at = block.start
+    if block.lacing == 0 { return block.pts }
+    // One block holds several packets here: go on to the right one.
+    let _ = next_block(mut p.clusters, m.mkv, mut p.reader)
+    load_block(m.tracks[track], m.mkv.tracks[track], block, mut p.reader, mut p.clusters, mut p.ready)?
+    check_reader(p.reader)?
+    let first = block.pts
+    let later: u64 = 0
+    for i in 0..p.ready.len() {
+        if p.ready.get(i) is .Some(packet) && (i == 0 || packet.pts <= at) {
+            first = packet.pts
+            later = i
+        }
+    }
+    for _ in 0..later { let _ = p.ready.pop_front() }
+    if !p.wanted[track] { p.ready.clear() }
+    first
+}
+
+priv fn key_before(t: Mp4Track, at: i64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..t.samples.len() {
+        let s = t.samples[i]
+        if !s.key { continue }
+        if found.is_some() && s.dts + s.shift.to_i64() > at { break }
+        found = .Some(i)
+    }
+    found
+}
+
+// The last keyframe at or before `at` when reading on from a cluster, or else the first keyframe.
+priv fn search(mut p: Packets, m: Media, track: u64, at: i64, cluster: u64) -> Option<Block> needs { Source } {
+    p.clusters = Clusters { cluster }
+    p.reader.at = cluster
+    let found: Option<Block> = .None
+    while next_block(mut p.clusters, m.mkv, mut p.reader) is .Some(block) {
+        if block.track != track || !block.key { continue }
+        if found.is_some() && block.pts > at { break }
+        found = .Some(block)
+        if block.pts > at { break }
+    }
+    found
+}
+
+priv const MAX_KEYFRAMES: u64 = 1_000_000
+
+/// The times of all keyframes of a track, in its ticks and in order. MP4 lists them in its headers.
+/// For Matroska this walks through the whole file, reading block headers but not the data, except of laced blocks.
+pub fn Media.keyframes(m: Media, track: u64) -> Vec<i64> needs { Source } fails { Error } {
+    if track >= m.tracks.len() { fail .NoSuchTrack { track } }
+    let out: Vec<i64> = []
+    if m.container is .Mp4 {
+        for s in m.mp4[track].samples { if s.key { out.push(s.dts + s.shift.to_i64()) } }
+    } else {
+        let p = packets_from(m, [])
+        while next_block(mut p.clusters, m.mkv, mut p.reader) is .Some(block) {
+            if block.track != track || !block.key { continue }
+            if out.len() >= MAX_KEYFRAMES { fail .LimitExceeded { what: "more than $MAX_KEYFRAMES keyframes" } }
+            if block.lacing == 0 {
+                out.push(block.pts)
+                continue
+            }
+            load_block(m.tracks[track], m.mkv.tracks[track], block, mut p.reader, mut p.clusters, mut p.ready)?
+            while p.ready.pop_front() is .Some(packet) { out.push(packet.pts) }
+        }
+        check_reader(p.reader)?
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// The keyframe times the file's own index gives for a track, without reading anything. An index
+/// may leave keyframes out. `.None` if there is no index for the track.
+pub fn Media.indexed_keyframes(m: Media, track: u64) -> Option<Vec<i64>> {
+    if track >= m.tracks.len() { return .None }
+    let out: Vec<i64> = []
+    if m.container is .Mp4 {
+        for s in m.mp4[track].samples { if s.key { out.push(s.dts + s.shift.to_i64()) } }
+    } else {
+        for cue in track_cues(m.mkv, track) { out.push(cue.at) }
+    }
+    if out.is_empty() { return .None }
+    out.sort()
+    out.dedup()
+    .Some(move out)
+}
+
+// Where a segment may start: a keyframe's time and the cluster it is in.
+@derive(Copy)
+priv struct Spot {
+    at: i64
+    cluster: u64
+}
+
+priv fn track_cues(m: Matroska, track: u64) -> Vec<Spot> {
+    let own = m.tracks[track].number
+    let delay = m.tracks[track].delay
+    let out: Vec<Spot> = []
+    for cue in m.cues {
+        if (cue.track ?? own) != own { continue }
+        let time = std.num.min(cue.time, MAX_TIME.to_u64()).to_i64()
+        out.push(Spot { at: clamp_time(time - delay), cluster: cue.cluster })
+    }
+    out
+}
+
+/// The contents of an attachment, by its position in `Media.attachments`. At most 128 MiB.
+pub fn Media.attachment(m: Media, index: u64) -> Vec<u8> needs { Source } fails { Error } {
+    if index >= m.attachments.len() { fail .NoSuchAttachment { attachment: index } }
+    let size = m.attachments[index].size
+    if size > MAX_MOOV_BYTES { fail .LimitExceeded { what: "the attachment is larger than 128 MiB" } }
+    let r = new_reader()
+    r.at = m.attachments[index].at
+    let body = read_bytes(mut r, size)
+    check_reader(r)?
+    let .Some(bytes) = body else { fail .Malformed { what: "the attachment is cut off" } }
+    bytes
+}

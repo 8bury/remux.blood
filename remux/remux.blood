@@ -1,0 +1,433 @@
+namespace remux
+
+@derive(Eq, Show)
+pub struct RemuxOptions {
+    /// Which tracks to keep, by `Track.index`, in the order they should have in the output: at most
+    /// one video track and any number of audio tracks. When empty: the first video track and all
+    /// audio tracks that can be written to MP4.
+    pub tracks: Vec<u64> = []
+    /// Segments last at least this many seconds and end at the next keyframe. Zero starts a
+    /// segment at every keyframe.
+    pub target_duration: f64 = 4.0
+    /// A segment with more packet data than this is refused. It has to fit in memory.
+    pub max_segment_bytes: u64 = 536_870_912
+}
+
+/// Seconds from the start of the output.
+@derive(Copy, Eq, Show)
+pub struct Segment {
+    pub start: f64
+    pub duration: f64
+}
+
+// How one track of the source becomes one track of the output.
+priv struct Route {
+    source: u64
+    base: TimeBase
+    out: TimeBase
+    private: Vec<u8>
+    // Time zero of the output and the first packet's time, both in output ticks.
+    origin: i64 = 0
+    first: Option<i64> = .None
+    // Ticks per packet, for sound whose packets all last the same.
+    frame: i64 = 0
+}
+
+/// Turns a file into fragmented MP4 without decoding it: a list of segments, any of which can be
+/// made on its own.
+///
+/// The output starts at zero: the earliest packet of the chosen tracks that is meant to be
+/// presented. Every packet from the first keyframe on ends up in exactly one segment, so the init
+/// segment followed by all segments is a complete file.
+pub struct Remuxer {
+    priv media: Media
+    priv muxer: Muxer
+    priv routes: Vec<Route>
+    // The route that decides where segments start: the video track, or else the first track.
+    priv guide: u64
+    priv spots: Vec<Spot>
+    priv segments: Vec<Segment>
+    priv limit: u64
+}
+
+// What is learned by reading the packets of a Matroska file from the start.
+priv struct Survey {
+    spots: Vec<Spot>
+    order: Vec<i64>
+    end: i64
+}
+
+/// Plans the segments. For a Matroska file this reads the packets at the start, and walks through
+/// the whole file if it has no index or no duration.
+pub fn Remuxer.new(move media: Media, options: RemuxOptions) -> Remuxer needs { Source } fails { Error } {
+    let target = options.target_duration
+    if !target.is_finite() || target < 0.0 || target > 1.0e9 { fail .InvalidOption { reason: "impossible target duration" } }
+    let chosen = choose_tracks(media, options.tracks)?
+    let guide = chosen.find_index({ i => media.tracks[i].kind is .Video }) ?? 0
+    let routes: Vec<Route> = []
+    let tracks: Vec<MuxTrack> = []
+    for index in chosen {
+        let own = MuxTrack.of(media.tracks[index])
+        if media.container is .Matroska { own.timescale = output_rate(media.tracks[index]) }
+        if own.codec is .Aac && own.codec_private.is_empty() { own.codec_private = aac_setup(own.sample_rate, own.channels) ?? [] }
+        if media.container is .Mp4 && media.mp4[index].mixed {
+            fail .UnsupportedCodec { track: index, codec: "${media.tracks[index].codec_id} with several sample entries" }
+        }
+        // Fails here for a track that can never be written, before reading any packets.
+        if !media.tracks[index].can_mux() { let _ = track_entry(own, index)? }
+        routes.push(Route { source: index, base: media.tracks[index].time_base, out: TimeBase { num: 1, den: own.timescale }, private: [] })
+        tracks.push(move own)
+    }
+    let found = if media.container is .Mp4 {
+        survey_mp4(media, mut routes, guide)
+    } else {
+        survey_matroska(media, mut routes, mut tracks, guide, target)?
+    }
+    if found.spots.is_empty() { fail .NoKeyframes { track: chosen[guide] } }
+    let origin = start_of(routes)
+    for i in 0..routes.len() {
+        let route = routes[i].out
+        routes[i].origin = NANOS.convert(origin, route)
+        tracks[i].lead = std.num.max(routes[i].origin - (routes[i].first ?? routes[i].origin), 0).to_u64()
+        if i == guide && !found.order.is_empty() {
+            let base = routes[i].base
+            let order: Vec<i64> = [base.convert(at, route) for at in found.order]
+            tracks[i].reorder = longest_wait(order)
+            tracks[i].lead += tracks[i].reorder
+        }
+        routes[i].private = tracks[i].codec_private.clone()
+    }
+    let end = found.end
+    if media.duration is .Some(seconds) { end = NANOS.ticks(seconds) }
+    let base = routes[guide].base
+    let starts: Vec<i64> = [std.num.max(base.convert(s.at, NANOS) - origin, 0) for s in found.spots]
+    starts[0] = 0
+    let spots: Vec<Spot> = []
+    let begins: Vec<i64> = []
+    let least = NANOS.ticks(target)
+    for i in 0..starts.len() {
+        if i > 0 && (starts[i] - begins[begins.len() - 1] < least || starts[i] <= begins[begins.len() - 1]) { continue }
+        spots.push(found.spots[i])
+        begins.push(starts[i])
+    }
+    let whole = std.num.max(end - origin, begins[begins.len() - 1] + 1_000_000)
+    let segments: Vec<Segment> = []
+    for i in 0..begins.len() {
+        let next = if i + 1 < begins.len() { begins[i + 1] } else { whole }
+        segments.push(Segment { start: NANOS.seconds(begins[i]), duration: NANOS.seconds(next - begins[i]) })
+    }
+    let muxer = Muxer.new(move tracks, NANOS.seconds(whole)) catch { e => fail source_track(e, chosen) }
+    Remuxer {
+        media: move media,
+        muxer: move muxer,
+        routes: move routes,
+        guide,
+        spots: move spots,
+        segments: move segments,
+        limit: options.max_segment_bytes,
+    }
+}
+
+// The muxer counts tracks from zero. Errors should name the track of the source instead.
+priv fn source_track(e: Error, chosen: Vec<u64>) -> Error {
+    match e {
+        .UnsupportedCodec { track, codec } => .UnsupportedCodec { track: chosen[track], codec: codec.clone() },
+        .BadCodecConfig { track, codec } => .BadCodecConfig { track: chosen[track], codec: codec.clone() },
+        .InvalidPacket { track, reason } => .InvalidPacket { track: chosen[track], reason: reason.clone() },
+        _ => e.clone(),
+    }
+}
+
+priv fn choose_tracks(media: Media, wanted: Vec<u64>) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    let videos: u64 = 0
+    if !wanted.is_empty() {
+        for index in wanted {
+            if index >= media.tracks.len() { fail .NoSuchTrack { track: index } }
+            if out.contains(index) { fail .InvalidOption { reason: "track $index is listed twice" } }
+            if media.tracks[index].kind is .Video { videos += 1 }
+            if videos > 1 { fail .InvalidOption { reason: "more than one video track" } }
+            out.push(index)
+        }
+        return out
+    }
+    let refused: Option<u64> = .None
+    for t in media.tracks {
+        if !(t.kind is .Video | .Audio) || t.kind is .Video && videos > 0 { continue }
+        if !t.can_mux() {
+            if refused.is_none() { refused = .Some(t.index) }
+            continue
+        }
+        if t.kind is .Video { videos += 1 }
+        out.push(t.index)
+    }
+    if out.is_empty() {
+        let .Some(index) = refused else { fail .NoTracks }
+        // Says why the first one was turned down.
+        let _ = track_entry(MuxTrack.of(media.tracks[index]), index)?
+        fail .NoTracks
+    }
+    out
+}
+
+// Matroska times are often whole milliseconds. Sound gets its sample rate, so packets can be put
+// back in their exact places, and video the usual 90 kHz when that loses nothing.
+priv fn output_rate(t: Track) -> u32 {
+    if t.kind is .Audio {
+        if t.codec is .Opus || t.sample_rate == 0 { return 48_000 }
+        return t.sample_rate
+    }
+    let b = t.time_base
+    if b.num != 1 || 90_000 % b.den == 0 || b.den > 10_000_000 { 90_000 } else { b.den }
+}
+
+// The earliest first packet, in nanoseconds. What comes before zero is not meant to be presented.
+priv fn start_of(routes: Vec<Route>) -> i64 {
+    let least: Option<i64> = .None
+    for route in routes {
+        if route.first is .Some(first) {
+            let at = route.out.convert(first, NANOS)
+            least = .Some(std.num.min(least ?? at, at))
+        }
+    }
+    std.num.max(least ?? 0, 0)
+}
+
+priv fn longest_wait(order: Vec<i64>) -> u64 {
+    let decoded = decode_times(order, 0)
+    let most: i64 = 0
+    for i in 0..order.len() { most = std.num.max(most, decoded[i] - order[i]) }
+    most.to_u64()
+}
+
+priv fn survey_mp4(media: Media, mut routes: Vec<Route>, guide: u64) -> Survey {
+    let out = Survey { spots: [], order: [], end: 0 }
+    for i in 0..routes.len() {
+        let source = routes[i].source
+        let samples = media.mp4[source].samples.len()
+        if samples == 0 { continue }
+        // Decode times decide how much lead is needed, and only presentation times where to start.
+        let s = media.mp4[source].samples[0]
+        routes[i].first = .Some(s.dts)
+        out.end = std.num.max(out.end, nanos_of(media, source, track_end(media.mp4[source])))
+    }
+    for s in media.mp4[routes[guide].source].samples {
+        if s.key { out.spots.push(Spot { at: s.dts + s.shift.to_i64(), cluster: 0 }) }
+    }
+    out.spots.sort_by { a, b => a.at.cmp(b.at) }
+    out
+}
+
+priv const SURVEY_FRAMES: u64 = 1000
+priv const SURVEY_NANOS: i64 = 60_000_000_000
+
+priv fn survey_matroska(media: Media, mut routes: Vec<Route>, mut tracks: Vec<MuxTrack>, guide: u64, target: f64) -> Survey needs { Source } fails { Error } {
+    let source = routes[guide].source
+    let base = routes[guide].base
+    let out = Survey { spots: track_cues(media.mkv, source), order: [], end: 0 }
+    out.spots.sort_by { a, b => a.at.cmp(b.at) }
+    let indexed = out.spots.len() >= 2
+    if !indexed { out.spots.clear() }
+    let whole = !indexed || media.duration.is_none()
+    let least = base.ticks(target)
+    let ordering = tracks[guide].kind is .Video
+    let keys: u64 = 0
+    let p = packets_from(media, [])
+    while next_block(mut p.clusters, media.mkv, mut p.reader) is .Some(block) {
+        let .Some(i) = routes.find_index({ route => route.source == block.track }) else { continue }
+        let when = nanos_of(media, block.track, block.pts)
+        if routes[i].first.is_none() {
+            p.ready.clear()
+            load_block(media.tracks[block.track], media.mkv.tracks[block.track], block, mut p.reader, mut p.clusters, mut p.ready)?
+            if p.ready.pop_front() is .Some(packet) { meet(media.mkv.tracks[block.track], mut routes[i], mut tracks[i], packet) }
+        }
+        out.end = std.num.max(out.end, when + nanos_of(media, block.track, block.duration.unwrap_or(0).to_i64()))
+        if i == guide {
+            if block.key { keys += 1 }
+            if ordering && keys == 1 && out.order.len() < SURVEY_FRAMES { out.order.push(block.pts) }
+            if !indexed && block.key {
+                let far = out.spots.is_empty() || block.pts - out.spots[out.spots.len() - 1].at >= std.num.max(least, 1)
+                if far && out.spots.len() < MAX_KEYFRAMES { out.spots.push(Spot { at: block.pts, cluster: block.cluster }) }
+            }
+        }
+        if whole { continue }
+        let settled = keys > 1 || !ordering && keys > 0 || out.order.len() >= SURVEY_FRAMES
+        if settled && routes.all({ route => route.first.is_some() }) { break }
+        // Some track has not started yet. Go on only if its header is not enough to write it.
+        if when > SURVEY_NANOS + (start_of(routes)) && !tracks.any({ t => t.codec_private.is_empty() && (t.codec is .Ac3 | .Eac3) }) { break }
+    }
+    check_reader(p.reader)?
+    out
+}
+
+// Learns from a track's first packet what the header did not say.
+priv fn meet(own: MkvTrack, mut route: Route, mut track: MuxTrack, packet: Packet) {
+    if track.codec_private.is_empty() {
+        track.codec_private = match track.codec {
+            .Ac3 => ac3_config(packet.data) ?? [],
+            .Eac3 => eac3_config(packet.data) ?? [],
+            .Vp9 => vp9_private(packet.data, track.width, track.height) ?? [],
+            _ => [],
+        }
+    }
+    let first = route.base.convert(packet.pts, route.out)
+    // The encoder delay is known more exactly than the rounded time of the packet.
+    if packet.pts + own.delay == 0 { first = -NANOS.convert(own.delay_ns, route.out) }
+    route.first = .Some(first)
+    if !(track.kind is .Audio) { return }
+    if packet_length(track.codec, track.codec_private, packet.data) is .Some(length) && length.rate > 0 {
+        route.frame = scale(length.samples, route.out.den.to_u64(), length.rate).to_i64()
+    }
+}
+
+/// The source tracks in the output, by `Track.index`. Output track ids count from 1 in this order.
+pub fn Remuxer.tracks(r: Remuxer) -> Vec<u64> { [route.source for route in r.routes] }
+
+pub fn Remuxer.segments(r: Remuxer) -> Vec<Segment> { r.segments.clone() }
+
+/// The length of the output in seconds.
+pub fn Remuxer.duration(r: Remuxer) -> f64 {
+    let last = r.segments[r.segments.len() - 1]
+    last.start + last.duration
+}
+
+/// See [[Muxer.mime]].
+pub fn Remuxer.mime(r: Remuxer) -> str { r.muxer.mime() }
+
+/// See [[Muxer.codecs]].
+pub fn Remuxer.codecs(r: Remuxer) -> str { r.muxer.codecs() }
+
+pub fn Remuxer.init(r: Remuxer) -> Vec<u8> { r.muxer.init() }
+
+/// Makes one segment. The [[Source]] must be the same file the `Media` was opened from.
+pub fn Remuxer.segment(r: Remuxer, index: u64) -> Vec<u8> needs { Source } fails { Error } {
+    if index >= r.segments.len() { fail .NoSuchSegment { segment: index } }
+    let packets = collect(r, index)?
+    if packets.is_empty() { fail .EmptyFragment }
+    let end = NANOS.ticks(r.segments[index].start + r.segments[index].duration)
+    for i in 0..r.routes.len() { retime(r, i, end, mut packets) }
+    let chosen = r.tracks()
+    r.muxer.fragment(index.to_u32() + 1, packets) catch { e => fail source_track(e, chosen) }
+}
+
+// Tracks are not perfectly interleaved in the file. A segment is looked for from the start of the
+// one before it to this long after its end.
+priv const INTERLEAVE_SECONDS: f64 = 3.0
+priv const MAX_SEGMENT_PACKETS: u64 = 1_000_000
+
+// The packets of a segment with their source times, and with `track` counting routes.
+priv fn collect(r: Remuxer, index: u64) -> Vec<Packet> needs { Source } fails { Error } {
+    let guide = r.routes[r.guide].source
+    let start: Option<i64> = if index > 0 { .Some(r.spots[index].at) } else { .None }
+    let end: Option<i64> = if index + 1 < r.spots.len() { .Some(r.spots[index + 1].at) } else { .None }
+    let p = r.media.packets_of(r.tracks())?
+    let from = nanos_of(r.media, guide, start ?? -MAX_TIME)
+    let to = nanos_of(r.media, guide, end ?? MAX_TIME)
+    if r.media.container is .Mp4 {
+        for route in r.routes {
+            p.next_sample[route.source] = first_sample(r.media, route.source, from, route.source == guide)
+        }
+    } else {
+        if index > 0 {
+            let back = if index > 1 { r.spots[index - 1].cluster } else { r.media.mkv.first_cluster }
+            p.clusters.cluster = back
+            p.reader.at = back
+        }
+        p.gate = .Some((guide, start ?? std.i64.MIN))
+        if end is .Some(at) {
+            let slack = r.media.tracks[guide].time_base.ticks(INTERLEAVE_SECONDS)
+            p.clusters.limit = std.num.max(at + r.media.mkv.tracks[guide].delay + slack, 0).to_u64()
+        }
+    }
+    let done: Vec<bool> = [false for _ in r.routes]
+    let out: Vec<Packet> = []
+    let total: u64 = 0
+    while p.next(r.media)? is .Some(found) {
+        let packet = move found
+        let source = packet.track
+        let route = r.routes.find_index({ route => route.source == source }) ?? 0
+        if done[route] { continue }
+        let when = nanos_of(r.media, source, packet.pts)
+        if route != r.guide && when < from { continue }
+        let after = if route == r.guide { packet.key && end is .Some(at) && packet.pts >= at } else { end.is_some() && when >= to }
+        if after {
+            done[route] = true
+            p.wanted[source] = false
+            if !done.contains(false) { break }
+            continue
+        }
+        total += packet.data.len()
+        if total > r.limit || out.len() >= MAX_SEGMENT_PACKETS { fail .LimitExceeded { what: "segment $index is too large" } }
+        packet.track = route
+        out.push(move packet)
+    }
+    out
+}
+
+// Where a track's part of a segment starts: at a keyframe for the guide, anywhere for the others.
+priv fn first_sample(media: Media, track: u64, from: i64, guide: bool) -> u64 {
+    let samples = media.mp4[track].samples.len()
+    for i in 0..samples {
+        let s = media.mp4[track].samples[i]
+        if (s.key || !guide) && nanos_of(media, track, s.dts + s.shift.to_i64()) >= from { return i }
+    }
+    samples
+}
+
+// Moves the packets of one route to output ticks, counted from the start of the output. The segment
+// ends at `end`, in nanoseconds of the output.
+priv fn retime(r: Remuxer, index: u64, end: i64, mut packets: Vec<Packet>) {
+    let base = r.routes[index].base
+    let out = r.routes[index].out
+    let origin = r.routes[index].origin
+    let track = r.media.tracks[r.routes[index].source].codec
+    let own: Vec<u64> = []
+    for n in 0..packets.len() { if packets[n].track == index { own.push(n) } }
+    if own.is_empty() { return }
+    let first = r.routes[index].first ?? 0
+    let frame = r.routes[index].frame
+    // How far rounding in the source can have moved a packet.
+    let blur = base.convert(1, out) + 1
+    let expected: Option<i64> = .None
+    for n in own {
+        let at = base.convert(packets[n].pts, out)
+        if packets[n].duration is .Some(d) {
+            packets[n].duration = .Some(base.convert(std.num.min(d, MAX_TIME.to_u64()).to_i64(), out).to_u64())
+        }
+        if packets[n].dts is .Some(dts) {
+            packets[n].dts = .Some(base.convert(dts, out) - origin)
+        } else if frame > 2 * blur {
+            let steps = (at - first + frame / 2).div_floor(frame)
+            let exact = first + steps * frame
+            if (exact - at).abs() <= blur {
+                at = exact
+            } else if expected is .Some(next) && (next - at).abs() <= blur {
+                at = next
+            }
+            let length = packet_length(track, r.routes[index].private, packets[n].data)
+            let lasts = match length {
+                .Some(l) if l.rate > 0 => scale(l.samples, out.den.to_u64(), l.rate).to_i64(),
+                _ => frame,
+            }
+            packets[n].duration = .Some(lasts.to_u64())
+            expected = .Some(at + lasts)
+        }
+        packets[n].pts = at - origin
+    }
+    let last = own[own.len() - 1]
+    if packets[last].dts.is_some() || frame > 2 * blur { return }
+    // Without decode times the last packet lasts until the end of the segment, within reason.
+    let shown: Vec<i64> = [packets[n].pts for n in own]
+    let decoded = decode_times(shown, 0)
+    let count = decoded.len()
+    let usual: u64 = if packets[last].duration is .Some(d) && d > 0 {
+        d
+    } else if count > 1 {
+        std.num.max((decoded[count - 1] - decoded[0]) / (count.to_i64() - 1), 1).to_u64()
+    } else {
+        std.num.max(out.den.to_u64() / 25, 1)
+    }
+    let left = NANOS.convert(end, out) - decoded[count - 1]
+    if left > 0 { usual = std.num.min(left.to_u64(), usual.saturating_mul(4)) }
+    packets[last].duration = .Some(usual)
+}

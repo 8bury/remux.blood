@@ -1,0 +1,61 @@
+namespace remux
+
+priv fn table(kind: str, head: [u32], rows: [u32], width: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = open_box(mut out, kind)
+    put_words(mut out, head)
+    out.push_u32_be((rows.len() / width).to_u32())
+    put_words(mut out, rows)
+    close_box(mut out, at)
+    out
+}
+
+priv fn boxed(kind: str, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_data_box(mut out, kind, join(parts))
+    out
+}
+
+// The samples that a set of tables describes, all of `size` bytes and in one chunk.
+priv fn samples_of(count: u32, move tables: Vec<Vec<u8>>) -> Vec<Sample> fails { Error } {
+    let parts = move tables
+    parts.push(table("stsz", [0, 1], [], 1))
+    parts.push(table("stco", [0], [100], 1))
+    parts.push(table("stsc", [0], [1, count, 1], 3))
+    let bytes = join(parts)
+    // The count of `stsz`, which `table` could not know.
+    if find_part(bytes, Part { kind: 0, from: 0, to: bytes.len() }, "stsz") is .Some(stsz) { bytes.put_u32_be(stsz.from + 8, count) }
+    let track = Track { index: 0, id: 1, kind: .Video, codec: .H264, codec_id: "avc1", time_base: TimeBase.per_second(1000) }
+    let own = Mp4Track { offset: 0, samples: [] }
+    let budget: u64 = 1000
+    read_samples(bytes, Part { kind: 0, from: 0, to: bytes.len() }, track, mut own, mut budget)?
+    own.samples.clone()
+}
+
+test "sample times follow variable durations and signed offsets" {
+    let durations = table("stts", [0], [3, 100, 2, 50, 10, 100], 2)
+    let offsets = table("ctts", [0], [4, 200, 1, 0xffffffce, 10, 0], 2)
+    let shown = [s.dts + s.shift.to_i64() for s in samples_of(8, [durations.clone(), move offsets])?]
+    assert shown == [200i64, 300, 400, 500, 300, 400, 500, 600]
+    let plain = [s.dts for s in samples_of(6, [move durations])?]
+    assert plain == [0i64, 100, 200, 300, 350, 400]
+}
+
+test "a sample table that claims billions of samples is refused" {
+    assert (try samples_of(0xffffffff, [table("stts", [0], [0xffffffff, 1], 2)])) is .Err(.LimitExceeded { .. })
+}
+
+priv fn offset_of(rows: [u32]) -> i64 {
+    let bytes = boxed("edts", [table("elst", [0], rows, 3)])
+    edit_offset(bytes, Part { kind: 0, from: 0, to: bytes.len() }, 1000, 12_800)
+}
+
+test "the first edit moves the track" {
+    // Half a second of nothing, then the track from tick 1024 on.
+    assert offset_of([500, 0xffffffff, 0x10000, 2000, 1024, 0x10000]) == 6400 - 1024
+    assert offset_of([2000, 1024, 0x10000]) == -1024
+    assert offset_of([500, 0xffffffff, 0x10000]) == 0
+    // What a second edit would do is not applied.
+    assert offset_of([1, 0, 0x10000, 1, 50, 0x10000]) == 0
+    assert offset_of([]) == 0
+}

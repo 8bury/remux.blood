@@ -1,0 +1,6 @@
+Package {
+    name: "remux.file"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [Dep { name: "remux", caps: [] }]
+}

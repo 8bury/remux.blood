@@ -1,0 +1,54 @@
+namespace remux
+
+/// Everything that can go wrong in this package.
+@derive(Eq, Show)
+pub enum Error {
+    /// The [[Source]] failed, or returned the wrong number of bytes.
+    Source { message: str }
+    /// The file is neither Matroska/WebM nor MP4/MOV.
+    UnknownContainer
+    /// A header the file cannot be read without is missing or damaged.
+    Malformed { what: str }
+    /// The file asks for more than this package accepts. See "Limits" in the README.
+    LimitExceeded { what: str }
+    /// No track has this index, or nothing was selected.
+    NoSuchTrack { track: u64 }
+    NoSuchSegment { segment: u64 }
+    NoSuchAttachment { attachment: u64 }
+    /// No track of the file can be written to MP4, or none was given.
+    NoTracks
+    /// The track can be read but not written to MP4.
+    UnsupportedCodec { track: u64, codec: str }
+    /// The codec needs setup data in MP4 that is missing or damaged.
+    BadCodecConfig { track: u64, codec: str }
+    /// The packets are stored with a compression or encryption this package cannot undo.
+    UnsupportedEncoding { track: u64, encoding: str }
+    /// The packet cannot be written as it is.
+    InvalidPacket { track: u64, reason: str }
+    InvalidOption { reason: str }
+    /// The track has no keyframe to start a segment with.
+    NoKeyframes { track: u64 }
+    /// There is nothing to write in this fragment.
+    EmptyFragment
+}
+
+/// A sentence in English for logs and command line tools.
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .Source(message) => "could not read the file: $message",
+        .UnknownContainer => "not a Matroska, WebM, MP4 or MOV file",
+        .Malformed(what) => "damaged file: $what",
+        .LimitExceeded(what) => "limit exceeded: $what",
+        .NoSuchTrack(track) => "there is no track $track",
+        .NoSuchSegment(segment) => "there is no segment $segment",
+        .NoSuchAttachment(attachment) => "there is no attachment $attachment",
+        .NoTracks => "there is no track to write",
+        .UnsupportedCodec { track, codec } => "track $track: $codec cannot be written to MP4",
+        .BadCodecConfig { track, codec } => "track $track: missing or damaged $codec setup data",
+        .UnsupportedEncoding { track, encoding } => "track $track: packets use unsupported $encoding",
+        .InvalidPacket { track, reason } => "track $track: $reason",
+        .InvalidOption(reason) => "invalid option: $reason",
+        .NoKeyframes(track) => "track $track has no keyframes",
+        .EmptyFragment => "the fragment has no packets",
+    }
+}

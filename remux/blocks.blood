@@ -1,0 +1,241 @@
+namespace remux
+
+priv const MAX_PACKET: u64 = 64 * 1024 * 1024
+
+// Where reading the clusters of a Matroska file has got to.
+priv struct Clusters {
+    cluster: u64
+    time: u64 = 0
+    ended: bool = false
+    truncated: bool = false
+    // Clusters later than this raw time are not read.
+    limit: u64 = std.u64.MAX
+}
+
+// A block before its data is read. `from..to` is what follows the block header.
+@derive(Copy)
+priv struct Block {
+    track: u64
+    pts: i64
+    key: bool
+    lacing: u8
+    duration: Option<u64>
+    from: u64
+    to: u64
+    start: u64
+    cluster: u64
+    cluster_time: u64
+}
+
+// Reads headers up to the next block of a known track and leaves the reader after that block.
+priv fn next_block(mut c: Clusters, m: Matroska, mut r: Reader) -> Option<Block> needs { Source } {
+    while !c.ended {
+        if r.at >= m.end { break }
+        let start = r.at
+        let .Some(e) = read_element(mut r) else {
+            c.truncated = true
+            break
+        }
+        if e.id == CLUSTER {
+            c.cluster = e.start
+            c.time = 0
+            continue
+        }
+        // Another file or segment follows, as in joined recordings.
+        if e.id == EBML || e.id == SEGMENT { break }
+        if e.size == OPEN_ENDED {
+            c.truncated = true
+            break
+        }
+        let end = element_end(e)
+        if end > m.end {
+            c.truncated = true
+            break
+        }
+        let found: Option<Block> = .None
+        match e.id {
+            0xe7 if e.size <= 8 => {
+                c.time = read_uint(mut r, e.size) ?? c.time
+                if c.time > c.limit { break }
+            }
+            0xa3 => found = read_block(m, c, mut r, start, end, true),
+            0xa0 => found = read_group(m, c, mut r, start, end),
+            _ => {}
+        }
+        r.at = end
+        if found is .Some(block) {
+            if block.to - block.from > MAX_PACKET {
+                c.truncated = true
+                continue
+            }
+            return .Some(block)
+        }
+    }
+    c.ended = true
+    .None
+}
+
+priv fn read_block(m: Matroska, c: Clusters, mut r: Reader, start: u64, end: u64, simple: bool) -> Option<Block> needs { Source } {
+    let number = read_vint(mut r, false)?
+    let relative = read_uint(mut r, 2)?
+    let flags = read_byte(mut r)?
+    if r.at > end { return .None }
+    let track = m.tracks.find_index { t => t.number == number }?
+    let near = std.num.min(c.time, MAX_TIME.to_u64()).to_i64()
+    let offset = if relative < 0x8000 { relative.to_i64() } else { relative.to_i64() - 0x10000 }
+    .Some(Block {
+        track,
+        pts: clamp_time(near + offset - m.tracks[track].delay),
+        key: simple && flags & 0x80 != 0,
+        lacing: (flags >> 1) & 3,
+        duration: .None,
+        from: r.at,
+        to: end,
+        start,
+        cluster: c.cluster,
+        cluster_time: c.time,
+    })
+}
+
+// A group holds one block. Further ones are not valid and are ignored.
+priv fn read_group(m: Matroska, c: Clusters, mut r: Reader, start: u64, end: u64) -> Option<Block> needs { Source } {
+    let found: Option<Block> = .None
+    let duration: Option<u64> = .None
+    let referenced = false
+    while read_child(mut r, end) is .Some(e) {
+        match e.id {
+            0xa1 if found.is_none() => found = read_block(m, c, mut r, start, element_end(e), false),
+            0x9b if e.size <= 8 => duration = read_uint(mut r, e.size),
+            0xfb => referenced = true,
+            _ => {}
+        }
+        r.at = element_end(e)
+    }
+    let block = found?
+    .Some(Block { key: !referenced, duration, ..block })
+}
+
+// Reads the data of a block and splits it into packets. The reader is put back afterwards.
+priv fn load_block(track: Track, own: MkvTrack, b: Block, mut r: Reader, mut c: Clusters, mut out: std.VecDeque<Packet>) needs { Source } fails { Error } {
+    if own.refused is .Some(encoding) { fail .UnsupportedEncoding { track: b.track, encoding: encoding.clone() } }
+    let after = r.at
+    r.at = b.from
+    let read = read_bytes(mut r, b.to - b.from)
+    r.at = after
+    let .Some(body) = read else {
+        c.truncated = true
+        return
+    }
+    let sizes: Vec<u64> = [body.len()]
+    let at: u64 = 0
+    if b.lacing != 0 {
+        let .Some(lace) = lace_sizes(body, b.lacing) else {
+            c.truncated = true
+            return
+        }
+        sizes = lace.sizes.clone()
+        at = lace.from
+    }
+    let count = sizes.len()
+    let since: u64 = 0
+    let total: u64 = 0
+    for size in sizes {
+        // Compressed frames can grow a lot, so the packets of one block are limited together too.
+        if total > MAX_PACKET {
+            c.truncated = true
+            return
+        }
+        let data: Vec<u8> = []
+        if own.zlib {
+            let .Some(plain) = inflate(body[at..at + size]) else {
+                c.truncated = true
+                at += size
+                continue
+            }
+            data = move plain
+        } else {
+            data.push_bytes(own.strip)
+            data.push_bytes(body[at..at + size])
+        }
+        if track.codec_id.starts_with("D_WEBVTT/") { data = webvtt_text(move data) }
+        at += size
+        total += data.len()
+        let lasts = track.default_duration ?? (packet_nanos(track, data) ?? 0)
+        out.push_back(Packet {
+            track: b.track,
+            pts: clamp_time(b.pts + NANOS.convert(since.to_i64(), track.time_base)),
+            dts: .None,
+            duration: match b.duration {
+                .Some(whole) => .Some(whole / count),
+                .None => match track.default_duration {
+                    .Some(ns) => .Some(NANOS.convert(ns.to_i64(), track.time_base).to_u64()),
+                    .None => .None,
+                },
+            },
+            key: b.key,
+            data: move data,
+        })
+        since += lasts
+    }
+}
+
+priv struct Lace {
+    sizes: Vec<u64>
+    from: u64
+}
+
+priv fn lace_sizes(bytes: [u8], lacing: u8) -> Option<Lace> {
+    if bytes.is_empty() { return .None }
+    let count = bytes[0].to_u64() + 1
+    let at: u64 = 1
+    let sizes: Vec<u64> = []
+    if lacing == 2 {
+        let left = bytes.len() - 1
+        if left % count != 0 { return .None }
+        for _ in 0..count { sizes.push(left / count) }
+        return .Some(Lace { sizes: move sizes, from: at })
+    }
+    let used: u64 = 0
+    if lacing == 1 {
+        for _ in 1..count {
+            let total: u64 = 0
+            loop {
+                if at >= bytes.len() { return .None }
+                let b = bytes[at].to_u64()
+                at += 1
+                total += b
+                if b < 255 { break }
+            }
+            sizes.push(total)
+            used += total
+        }
+    } else if count > 1 {
+        let first = vint_at(bytes, at)?
+        at += first.width
+        let size = first.value.to_i64()
+        sizes.push(first.value)
+        used = first.value
+        for _ in 2..count {
+            let next = vint_at(bytes, at)?
+            at += next.width
+            size += next.value.to_i64() - ((1i64 << (next.width * 7 - 1).to_i64()) - 1)
+            if size < 0 || size > MAX_PACKET.to_i64() { return .None }
+            sizes.push(size.to_u64())
+            used += size.to_u64()
+        }
+    }
+    let left = bytes.len() - at
+    if used > left { return .None }
+    sizes.push(left - used)
+    .Some(Lace { sizes: move sizes, from: at })
+}
+
+// Older WebM files put the caption's identifier and settings on two lines before its text.
+priv fn webvtt_text(move data: Vec<u8>) -> Vec<u8> {
+    let at: u64 = 0
+    for _ in 0..2 {
+        let .Some(end) = data.view_of()[at..].find_byte_opt('\n') else { return data }
+        at += end + 1
+    }
+    data.view_of()[at..].to_vec()
+}

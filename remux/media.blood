@@ -1,0 +1,147 @@
+namespace remux
+
+@derive(Copy, Eq, Show)
+pub enum Container {
+    /// Matroska and WebM.
+    Matroska
+    /// MP4, MOV and their relatives, fragmented or not.
+    Mp4
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackKind { Video, Audio, Subtitle, Other }
+
+/// The codecs this package knows by name. `Track.codec_id` has the file's own name for the rest.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    H264
+    Hevc
+    Av1
+    Vp8
+    Vp9
+    Mpeg4
+    Aac
+    Mp3
+    Ac3
+    Eac3
+    Opus
+    Vorbis
+    Flac
+    Alac
+    Dts
+    TrueHd
+    Pcm
+    /// Plain text, one packet per caption. SRT files become this in Matroska.
+    Srt
+    Ass
+    WebVtt
+    /// 3GPP timed text (`tx3g`).
+    MovText
+    Pgs
+    VobSub
+    Other
+}
+
+/// Color description, with the numbers of ISO/IEC 23091-2 (2 means unspecified).
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub primaries: u16 = 2
+    pub transfer: u16 = 2
+    pub matrix: u16 = 2
+    pub full_range: bool = false
+}
+
+/// One track of a file, whether or not this package can write it to MP4.
+@derive(Eq, Show)
+pub struct Track {
+    /// Position in `Media.tracks`. Everything else in this package refers to tracks by it.
+    pub index: u64
+    /// The track number the file itself uses.
+    pub id: u64
+    pub kind: TrackKind
+    pub codec: Codec
+    /// The Matroska codec id (`V_VP9`) or the MP4 sample entry type (`avc1`).
+    pub codec_id: str
+    /// Setup data for the decoder, in the layout Matroska uses for the codec, whichever container
+    /// it came from: an `avcC`, `hvcC` or `av1C` record, an AudioSpecificConfig, an `OpusHead`,
+    /// FLAC metadata starting with `fLaC`, an ASS header. AC-3 and E-AC-3 tracks from MP4 have the
+    /// contents of `dac3` or `dec3`.
+    pub codec_private: Vec<u8> = []
+    /// What one tick of this track's packet times is worth.
+    pub time_base: TimeBase
+    /// A BCP 47 tag if the file has one, otherwise an ISO 639-2 code such as `eng` or `und`.
+    pub language: str = "und"
+    pub title: Option<str> = .None
+    pub default: bool = false
+    pub forced: bool = false
+    pub enabled: bool = true
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// The shape the picture should be shown in. Only the proportion matters.
+    pub display_width: u32 = 0
+    pub display_height: u32 = 0
+    pub color: Option<Color> = .None
+    pub sample_rate: u32 = 0
+    pub channels: u32 = 0
+    pub bit_depth: u32 = 0
+    /// How long each packet lasts, in nanoseconds, when the track header says so.
+    pub default_duration: Option<u64> = .None
+    /// The complete MP4 sample entry box, for tracks read from MP4.
+    pub sample_entry: Option<Vec<u8>> = .None
+}
+
+/// One coded picture, block of sound or caption, as it is stored in the file.
+@derive(Eq, Show)
+pub struct Packet {
+    /// The `Track.index` it belongs to.
+    pub track: u64
+    /// When to present it, in ticks of the track's time base. Negative times are material that
+    /// comes before the start, such as encoder delay.
+    pub pts: i64
+    /// When to decode it. Matroska does not store this, so there it is `.None`.
+    pub dts: Option<i64> = .None
+    /// `.None` when the file does not say.
+    pub duration: Option<u64> = .None
+    pub key: bool = false
+    pub data: Vec<u8> = []
+}
+
+@derive(Eq, Show)
+pub struct Chapter {
+    pub start_ns: u64
+    pub end_ns: Option<u64> = .None
+    pub title: str = ""
+    pub language: str = "und"
+    /// 0 for a chapter, 1 for a chapter inside it, and so on.
+    pub depth: u64 = 0
+    pub hidden: bool = false
+}
+
+/// What a [[Tag]] describes.
+@derive(Copy, Eq, Show)
+pub enum TagTarget {
+    File
+    Track { index: u64 }
+    /// A chapter, edition or attachment, by the unique id the file gives it.
+    Other { uid: u64 }
+}
+
+@derive(Eq, Show)
+pub struct Tag {
+    /// A tag inside another one is named `PARENT/CHILD`.
+    pub name: str
+    pub value: str
+    pub language: str = "und"
+    pub target: TagTarget = .File
+}
+
+/// A file stored inside the media file, such as a font or a cover. `Media.attachment` reads it.
+@derive(Eq, Show)
+pub struct Attachment {
+    pub name: str
+    pub mime: str
+    pub description: str = ""
+    pub uid: u64 = 0
+    pub size: u64
+    priv at: u64
+}

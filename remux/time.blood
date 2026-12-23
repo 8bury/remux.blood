@@ -1,0 +1,66 @@
+namespace remux
+
+// Every time in the package stays within this range, so adding two of them cannot overflow.
+priv const MAX_TIME: i64 = 1i64 << 61
+
+/// The length of one tick: `num / den` seconds. A track's times count these ticks.
+@derive(Copy, Eq, Show)
+pub struct TimeBase {
+    pub num: u32
+    pub den: u32
+}
+
+/// `num / den` seconds in lowest terms. A zero in either place gives 1/1.
+pub fn TimeBase.new(num: u32, den: u32) -> TimeBase {
+    if num == 0 || den == 0 { return TimeBase { num: 1, den: 1 } }
+    let shared = common(num.to_u64(), den.to_u64()).to_u32()
+    TimeBase { num: num / shared, den: den / shared }
+}
+
+/// `1 / rate` seconds, the usual MP4 form.
+pub fn TimeBase.per_second(rate: u32) -> TimeBase { TimeBase.new(1, rate) }
+
+pub fn TimeBase.seconds(b: TimeBase, ticks: i64) -> f64 { ticks.to_f64() * b.num.to_f64() / b.den.to_f64() }
+
+/// The nearest tick to a time in seconds.
+pub fn TimeBase.ticks(b: TimeBase, seconds: f64) -> i64 {
+    if b.num == 0 { return 0 }
+    let most = MAX_TIME.to_f64()
+    (seconds * b.den.to_f64() / b.num.to_f64()).round().clamp(-most, most).to_i64()
+}
+
+/// The same moment in another time base, to the nearest tick. Exact arithmetic, saturating.
+pub fn TimeBase.convert(b: TimeBase, ticks: i64, to: TimeBase) -> i64 {
+    if b == to { return clamp_time(ticks) }
+    let up = b.num.to_u64() * to.den.to_u64()
+    let down = b.den.to_u64() * to.num.to_u64()
+    if down == 0 { return 0 }
+    let size = ticks.unsigned_abs()
+    let out = clamp_time(scale(size, up, down).to_i64())
+    if ticks < 0 { -out } else { out }
+}
+
+priv const NANOS: TimeBase = TimeBase { num: 1, den: 1_000_000_000 }
+
+priv fn clamp_time(ticks: i64) -> i64 { std.num.max(std.num.min(ticks, MAX_TIME), -MAX_TIME) }
+
+priv fn common(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+// value * up / down to the nearest integer, at most MAX_TIME.
+priv fn scale(value: u64, up: u64, down: u64) -> u64 {
+    let most = MAX_TIME.to_u64()
+    let wide = value.mul_wide(up)
+    if wide.hi >= down { return most }
+    let .Some((whole, rest)) = (try std.u64.div_rem_wide(wide, down)).ok() else { return most }
+    let near = if rest >= down - rest { whole.saturating_add(1) } else { whole }
+    std.num.min(near, most)
+}

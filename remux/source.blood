@@ -1,0 +1,109 @@
+namespace remux
+
+/// Why a [[Source]] could not answer.
+@derive(Eq, Show)
+pub struct Source.Error {
+    pub message: str
+}
+
+/// Random access to the bytes of one media file. Everything in this package that reads needs it, so
+/// a file on disk, a buffer or a remote object all work the same way.
+///
+/// `read` must return exactly `len` bytes. It is never asked for bytes past `size`, nor for more
+/// than 128 MiB at once. A shorter or longer answer is reported as an error.
+pub service Source {
+    fn size() -> u64 fails { Source.Error }
+    fn read(at: u64, len: u64) -> Vec<u8> fails { Source.Error }
+}
+
+/// A file that is already in memory.
+pub layer Source.Memory(move bytes: Vec<u8>): Source {
+    fn size() -> u64 { bytes.len() }
+    fn read(at: u64, len: u64) -> Vec<u8> {
+        let out: Vec<u8> = []
+        if at <= bytes.len() && len <= bytes.len() - at { out.push_bytes(bytes[at..at + len]) }
+        out
+    }
+}
+
+priv const WINDOW: u64 = 64 * 1024
+
+// Reads never fail one by one. A source error makes everything after it look like the end of the
+// file, and `check_reader` reports it once the caller is done.
+priv struct Reader {
+    size: u64
+    at: u64 = 0
+    base: u64 = 0
+    window: Vec<u8> = []
+    broken: Option<str> = .None
+}
+
+priv fn new_reader() -> Reader needs { Source } {
+    match (try Source.size()) {
+        .Ok(size) => Reader { size },
+        .Err(e) => Reader { size: 0, broken: .Some(e.message.clone()) },
+    }
+}
+
+priv fn check_reader(r: Reader) fails { Error } {
+    if r.broken is .Some(message) { fail .Source { message: message.clone() } }
+}
+
+priv fn fetch(mut r: Reader, at: u64, len: u64) -> Vec<u8> needs { Source } {
+    if r.broken.is_some() || at > r.size || len > r.size - at { return [] }
+    let bytes = Source.read(at, len) catch { e => return give_up(mut r, e.message.clone()) }
+    if bytes.len() == len { return bytes }
+    give_up(mut r, "asked for $len bytes at $at, got ${bytes.len()}")
+}
+
+priv fn give_up(mut r: Reader, move problem: str) -> Vec<u8> {
+    r.broken = .Some(move problem)
+    r.size = 0
+    []
+}
+
+priv fn fill_window(mut r: Reader) -> bool needs { Source } {
+    if r.at >= r.base && r.at - r.base < r.window.len() { return true }
+    if r.at >= r.size { return false }
+    let want = std.num.min(WINDOW, r.size - r.at)
+    r.window = fetch(mut r, r.at, want)
+    r.base = r.at
+    !r.window.is_empty()
+}
+
+priv fn read_byte(mut r: Reader) -> Option<u8> needs { Source } {
+    if r.at >= r.size || !fill_window(mut r) { return .None }
+    let value = r.window[r.at - r.base]
+    r.at += 1
+    .Some(value)
+}
+
+priv fn read_bytes(mut r: Reader, len: u64) -> Option<Vec<u8>> needs { Source } {
+    if r.at > r.size || len > r.size - r.at { return .None }
+    let out: Vec<u8> = []
+    if len == 0 { return .Some(move out) }
+    let end = r.at + len
+    if len < WINDOW && (r.at < r.base || end > r.base + r.window.len()) {
+        r.window.clear()
+        let _ = fill_window(mut r)
+    }
+    if r.at >= r.base && end <= r.base + r.window.len() {
+        out.push_bytes(r.window[r.at - r.base..end - r.base])
+    } else {
+        out = fetch(mut r, r.at, len)
+    }
+    if out.len() != len { return .None }
+    r.at = end
+    .Some(move out)
+}
+
+priv fn big_endian(bytes: [u8]) -> u64 {
+    let value: u64 = 0
+    for b in bytes { value = (value << 8) | b.to_u64() }
+    value
+}
+
+priv fn read_uint(mut r: Reader, len: u64) -> Option<u64> needs { Source } {
+    let bytes = read_bytes(mut r, len)?
+    .Some(big_endian(bytes))
+}

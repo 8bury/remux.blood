@@ -1,0 +1,36 @@
+namespace remux
+
+@derive(Eq, Show)
+pub struct PlaylistOptions {
+    /// Where the init segment is, as a URI relative to the playlist.
+    pub init: str = "init.mp4"
+    /// Segment `n` is at `prefix`, `n` counted from zero, and `suffix`.
+    pub prefix: str = "segment-"
+    pub suffix: str = ".m4s"
+}
+
+/// An HLS media playlist for all segments, ready to serve next to them. It holds every selected
+/// track in one stream: players choose between audio tracks inside it only if they support that.
+pub fn Remuxer.playlist(r: Remuxer, options: PlaylistOptions) -> str fails { Error } {
+    if !uri_safe(options.init) || !uri_safe(options.prefix) || !uri_safe(options.suffix) {
+        fail .InvalidOption { reason: "quotes, spaces and control characters do not belong in a playlist URI" }
+    }
+    let longest: f64 = 0.0
+    for s in r.segments { longest = longest.max(s.duration) }
+    let out = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:${std.num.max(longest.round().to_u64(), 1)}\n"
+    out.push("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n")
+    out.push("#EXT-X-MAP:URI=\"${options.init}\"\n")
+    for i in 0..r.segments.len() {
+        out.push("#EXTINF:${std.text.fmt_f64_fixed(r.segments[i].duration, 6)},\n${options.prefix}$i${options.suffix}\n")
+    }
+    out.push("#EXT-X-ENDLIST\n")
+    out
+}
+
+priv fn uri_safe(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c <= ' ' || c == '"' || c == 0x7f { return false }
+    }
+    true
+}

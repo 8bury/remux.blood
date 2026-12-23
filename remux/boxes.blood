@@ -1,0 +1,201 @@
+namespace remux
+
+priv const KEY_FLAGS: u32 = 0x02000000
+priv const DELTA_FLAGS: u32 = 0x01010000
+
+priv fn open_box(mut out: Vec<u8>, kind: str) -> u64 {
+    let at = out.len()
+    out.push_u32_be(0)
+    out.push_str(kind)
+    at
+}
+
+priv fn close_box(mut out: Vec<u8>, at: u64) { out.put_u32_be(at, (out.len() - at).to_u32()) }
+
+priv fn put_words(mut out: Vec<u8>, words: [u32]) {
+    for word in words { out.push_u32_be(word) }
+}
+
+priv fn put_box(mut out: Vec<u8>, kind: str, words: [u32]) {
+    let at = open_box(mut out, kind)
+    put_words(mut out, words)
+    close_box(mut out, at)
+}
+
+priv fn put_matrix(mut out: Vec<u8>) { put_words(mut out, [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000]) }
+
+priv fn put_data_box(mut out: Vec<u8>, kind: str, data: [u8]) {
+    let at = open_box(mut out, kind)
+    out.push_bytes(data)
+    close_box(mut out, at)
+}
+
+priv fn visual_entry(config: Config, t: MuxTrack) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = open_box(mut out, config.kind)
+    put_words(mut out, [0, 1, 0, 0, 0, 0])
+    out.push_u16_be(t.width.to_u16())
+    out.push_u16_be(t.height.to_u16())
+    put_words(mut out, [0x480000, 0x480000, 0])
+    out.push_u16_be(1)
+    put_words(mut out, [0, 0, 0, 0, 0, 0, 0, 0])
+    out.push_u16_be(24)
+    out.push_u16_be(0xffff)
+    put_data_box(mut out, config.box, config.data)
+    let across = t.display_width.to_u64() * t.height.to_u64()
+    let down = t.display_height.to_u64() * t.width.to_u64()
+    if across != 0 && down != 0 && across != down {
+        let shared = common(across, down)
+        if across / shared <= 0xffffffff && down / shared <= 0xffffffff {
+            put_box(mut out, "pasp", [(across / shared).to_u32(), (down / shared).to_u32()])
+        }
+    }
+    if t.color is .Some(c) {
+        let colr = open_box(mut out, "colr")
+        out.push_str("nclx")
+        out.push_u16_be(c.primaries)
+        out.push_u16_be(c.transfer)
+        out.push_u16_be(c.matrix)
+        out.push(if c.full_range { 0x80 } else { 0 })
+        close_box(mut out, colr)
+    }
+    close_box(mut out, at)
+    out
+}
+
+priv fn sound_entry(config: Config, t: MuxTrack) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = open_box(mut out, config.kind)
+    put_words(mut out, [0, 1, 0, 0])
+    out.push_u16_be(std.num.min(t.channels, 0xffff).to_u16())
+    out.push_u16_be(16)
+    out.push_u32_be(0)
+    let rate = if t.codec is .Opus { 48_000 } else { t.sample_rate }
+    // The field has 16 bits. Higher rates are left to the codec's own box.
+    out.push_u32_be(if rate <= 0xffff { rate << 16 } else { 0 })
+    put_data_box(mut out, config.box, config.data)
+    close_box(mut out, at)
+    out
+}
+
+priv fn put_trak(mut out: Vec<u8>, id: u32, t: MuxTrack, enabled: bool, entry: [u8]) {
+    let sound = t.kind is .Audio
+    let trak = open_box(mut out, "trak")
+    let tkhd = open_box(mut out, "tkhd")
+    put_words(mut out, [if enabled { 3 } else { 2 }, 0, 0, id, 0, 0, 0, 0, if sound { 1 } else { 0 }, if sound { 0x01000000 } else { 0 }])
+    put_matrix(mut out)
+    // The width as shown, so that players which ignore `pasp` still get the shape right.
+    let shown = if t.display_width == 0 || t.display_height == 0 { t.width } else { scale(t.height.to_u64(), t.display_width.to_u64(), t.display_height.to_u64()).to_u32() }
+    put_words(mut out, if sound { [0, 0] } else { [std.num.min(shown, 0xffff) << 16, t.height << 16] })
+    close_box(mut out, tkhd)
+    if t.lead > 0 {
+        let edts = open_box(mut out, "edts")
+        let elst = open_box(mut out, "elst")
+        put_words(mut out, [0x01000000, 1, 0, 0])
+        out.push_u64_be(t.lead)
+        put_words(mut out, [0x10000])
+        close_box(mut out, elst)
+        close_box(mut out, edts)
+    }
+    let mdia = open_box(mut out, "mdia")
+    put_box(mut out, "mdhd", [0, 0, 0, t.timescale, 0, pack_language(t.language) << 16])
+    if t.language.len() != 3 || t.language.contains("-") {
+        let elng = open_box(mut out, "elng")
+        put_words(mut out, [0])
+        put_name(mut out, t.language)
+        close_box(mut out, elng)
+    }
+    let hdlr = open_box(mut out, "hdlr")
+    put_words(mut out, [0, 0])
+    out.push_str(if sound { "soun" } else { "vide" })
+    put_words(mut out, [0, 0, 0])
+    put_name(mut out, t.title)
+    close_box(mut out, hdlr)
+    let minf = open_box(mut out, "minf")
+    if sound { put_box(mut out, "smhd", [0, 0]) } else { put_box(mut out, "vmhd", [1, 0, 0]) }
+    let dinf = open_box(mut out, "dinf")
+    let dref = open_box(mut out, "dref")
+    put_words(mut out, [0, 1])
+    put_box(mut out, "url ", [1])
+    close_box(mut out, dref)
+    close_box(mut out, dinf)
+    let stbl = open_box(mut out, "stbl")
+    let stsd = open_box(mut out, "stsd")
+    put_words(mut out, [0, 1])
+    out.push_bytes(entry)
+    close_box(mut out, stsd)
+    put_box(mut out, "stts", [0, 0])
+    put_box(mut out, "stsc", [0, 0])
+    put_box(mut out, "stsz", [0, 0, 0])
+    put_box(mut out, "stco", [0, 0])
+    close_box(mut out, stbl)
+    close_box(mut out, minf)
+    close_box(mut out, mdia)
+    if !t.title.is_empty() {
+        let udta = open_box(mut out, "udta")
+        put_data_box(mut out, "name", t.title)
+        close_box(mut out, udta)
+    }
+    close_box(mut out, trak)
+}
+
+priv fn put_name(mut out: Vec<u8>, text: str) {
+    for i in 0..text.len() { if text.byte(i) != 0 { out.push(text.byte(i)) } }
+    out.push(0)
+}
+
+// Three letters in 15 bits. Anything else is `und`.
+priv fn pack_language(code: str) -> u32 {
+    let und: u32 = 0x55c4
+    if code.len() != 3 { return und }
+    let out: u32 = 0
+    for i in 0..3u64 {
+        let letter = code.byte(i)
+        if letter < 'a' || letter > 'z' { return und }
+        out = out << 5 | (letter - 0x60).to_u32()
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Piece {
+    duration: u32
+    size: u32
+    key: bool
+    shift: i32
+}
+
+// The part of a fragment that belongs to one track. `base` is the decode time of its first sample.
+priv struct Run {
+    id: u32
+    base: u64
+    pieces: Vec<Piece>
+    bytes: u64
+}
+
+// Returns where the offset of the track's data has to be written.
+priv fn put_run(mut out: Vec<u8>, run: Run) -> u64 {
+    let traf = open_box(mut out, "traf")
+    put_box(mut out, "tfhd", [0x020000, run.id])
+    let tfdt = open_box(mut out, "tfdt")
+    out.push_u32_be(0x01000000)
+    out.push_u64_be(run.base)
+    close_box(mut out, tfdt)
+    let trun = open_box(mut out, "trun")
+    let shifted = false
+    let signed: u32 = 0
+    for p in run.pieces {
+        if p.shift != 0 { shifted = true }
+        if p.shift < 0 { signed = 0x01000000 }
+    }
+    put_words(mut out, [signed | if shifted { 0xf01 } else { 0x701 }, run.pieces.len().to_u32()])
+    let offset = out.len()
+    out.push_u32_be(0)
+    for p in run.pieces {
+        put_words(mut out, [p.duration, p.size, if p.key { KEY_FLAGS } else { DELTA_FLAGS }])
+        if shifted { out.push_u32_be(p.shift.to_u32()) }
+    }
+    close_box(mut out, trun)
+    close_box(mut out, traf)
+    offset
+}

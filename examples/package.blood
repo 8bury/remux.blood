@@ -1,0 +1,8 @@
+Package {
+    name: "examples"
+    entry: "examples.main"
+    deps: [
+        Dep { name: "remux" }
+        Dep { name: "remux.file", caps: [.Fs] }
+    ]
+}

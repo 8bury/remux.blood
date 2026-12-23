@@ -1,0 +1,52 @@
+namespace remux
+
+test "times convert to the nearest tick and saturate" {
+    let millis = TimeBase.new(1_000_000, 1_000_000_000)
+    assert millis == TimeBase { num: 1, den: 1000 }
+    let video = TimeBase.per_second(90_000)
+    assert millis.convert(40, video) == 3600
+    assert video.convert(3000, millis) == 33
+    assert video.convert(-3000, millis) == -33
+    assert video.convert(45, millis) == 1
+    assert millis.convert(std.i64.MAX, video) == MAX_TIME
+    assert millis.convert(std.i64.MIN, video) == -MAX_TIME
+    assert TimeBase.per_second(48_000).convert(1i64 << 50, TimeBase.per_second(4_294_967_295)) == MAX_TIME
+    assert millis.seconds(1500) == 1.5
+    assert millis.ticks(1.5) == 1500
+    assert millis.ticks(0.0 / 0.0) == 0
+}
+
+layer Source.Failing: Source {
+    fn size() -> u64 { 10 }
+    fn read(at: u64, len: u64) -> Vec<u8> fails { Source.Error } { fail Source.Error { message: "disk on fire" } }
+}
+
+layer Source.Short: Source {
+    fn size() -> u64 { 10 }
+    fn read(at: u64, len: u64) -> Vec<u8> { [1, 2, 3] }
+}
+
+test "a failing source is an error, not the end of the file" {
+    provide { Source.Failing } {
+        let r = new_reader()
+        assert read_byte(mut r).is_none()
+        assert (try check_reader(r)) is .Err(.Source(message)) && message == "disk on fire"
+    }
+    provide { Source.Short } {
+        let r = new_reader()
+        assert read_bytes(mut r, 9).is_none()
+        assert (try check_reader(r)).is_err()
+    }
+}
+
+test "the reader stops at the end of the file" {
+    provide { Source.Memory([1, 2, 3, 4]) } {
+        let r = new_reader()
+        assert read_uint(mut r, 2) == .Some(0x0102)
+        assert read_bytes(mut r, 3).is_none()
+        assert read_byte(mut r) == .Some(3)
+        r.at = std.u64.MAX
+        assert read_byte(mut r).is_none() && read_bytes(mut r, std.u64.MAX).is_none()
+        assert (try check_reader(r)).is_ok()
+    }
+}

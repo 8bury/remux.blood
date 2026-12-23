@@ -1,0 +1,26 @@
+namespace remux.file
+
+/// A file on disk as a [[remux.Source]]. It is opened once, when the layer is provided, and closed
+/// when the `provide` block ends. The file must not change in between.
+pub layer OnDisk(path: str): remux.Source needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = open_file(path)?
+    defer close_file(move fd)
+    let bytes: u64 = file_size(fd)?
+    fn size() -> u64 { bytes }
+    fn read(at: u64, len: u64) -> Vec<u8> fails { remux.Source.Error } {
+        let into = std.bytes.Bytes.new()
+        while into.len() < len {
+            let got = std.sys.Fs.read_at(fd, at + into.len(), len - into.len(), mut into) catch {
+                e => fail remux.Source.Error { message: "$e" }
+            }
+            if got == 0 { break }
+        }
+        into.into_vec()
+    }
+}
+
+priv fn open_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.open(path, .Read)? }
+
+priv fn close_file(move fd: std.os.Fd) needs { std.sys.Fs } { std.sys.Fs.close_quiet(move fd) }
+
+priv fn file_size(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.size(fd)? }

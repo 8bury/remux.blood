@@ -1,0 +1,120 @@
+namespace remux
+
+priv fn sound_config() -> MuxTrack {
+    MuxTrack { kind: .Audio, codec: .Aac, codec_private: [0x11, 0x90], timescale: 48_000, sample_rate: 48_000, channels: 2, language: "por", title: "Commentary" }
+}
+
+priv fn picture_config() -> MuxTrack {
+    MuxTrack { kind: .Video, codec: .H264, codec_private: avc_setup(), timescale: 90_000, width: 320, height: 180, lead: 6000, reorder: 6000 }
+}
+
+test "the track default duration follows the timestamp scale" {
+    for scale in [1u32, 1_000, 1_000_000] {
+        let base = TimeBase.new(scale, 1_000_000_000)
+        assert base.convert(NANOS.convert(40_000_000, base), TimeBase.per_second(90_000)) == 3_600
+    }
+}
+
+test "reordered pictures get increasing decode times" {
+    assert decode_times([9000, 18000, 12000, 15000], 3000) == [6000i64, 9000, 12000, 15000]
+    assert decode_times([1, 2, 3], 0) == [1i64, 2, 3]
+    assert decode_times([5, 5, 5], 0) == [5i64, 6, 7]
+    assert longest_wait([9000, 18000, 12000, 15000]) == 3000
+}
+
+test "packets from an application come back out of the file as they went in" {
+    let m = Muxer.new([picture_config(), sound_config()], 0.0)?
+    assert m.mime() == "video/mp4; codecs=\"avc1.42001e, mp4a.40.2\""
+    // The second picture shown is the third one decoded.
+    let times: [i64; 4] = [0, 9000, 3000, 6000]
+    let given: Vec<Packet> = []
+    for i in 0..4u64 { given.push(Packet { track: 0, pts: times[i], duration: .Some(3000), key: i == 0, data: [i.to_u8(), 9] }) }
+    for i in 0..5u64 { given.push(Packet { track: 1, pts: i.to_i64() * 1024, key: true, data: [i.to_u8()] }) }
+    let whole = m.init()
+    whole.push_bytes(m.fragment(1, given)?)
+    provide { Source.Memory(move whole) } {
+        let media = open()?
+        assert media.tracks[1].language == "por" && media.tracks[1].title == .Some("Commentary")
+        assert media.tracks[1].codec_private == [0x11, 0x90] && media.tracks[1].channels == 2
+        for track in 0..2u64 {
+            let p = media.packets_of([track])?
+            for want in given {
+                if want.track != track { continue }
+                let .Some(got) = p.next(media)? else {
+                    assert false
+                    return
+                }
+                assert got.pts == want.pts && got.data == want.data && got.key == want.key
+                assert (got.dts ?? 0) <= got.pts
+                assert got.duration == .Some(if track == 0 { 3000 } else { 1024 })
+            }
+            assert p.next(media)?.is_none()
+        }
+    }
+}
+
+test "pictures that wait longer than announced are still decoded before they are shown" {
+    let track = picture_config()
+    track.reorder = 0
+    let shown: [i64; 5] = [0, 12_000, 9000, 3000, 6000]
+    let given = [Packet { track: 0, pts: at, duration: .Some(3000), data: [1] } for at in shown]
+    let m = Muxer.new([move track], 0.0)?
+    let whole = m.init()
+    whole.push_bytes(m.fragment(1, given)?)
+    provide { Source.Memory(move whole) } {
+        let media = open()?
+        let p = media.packets()
+        let before = std.i64.MIN
+        while p.next(media)? is .Some(packet) {
+            let .Some(dts) = packet.dts else { continue }
+            assert dts > before && dts <= packet.pts
+            before = dts
+        }
+    }
+}
+
+test "what cannot be written is a typed error" {
+    assert (try Muxer.new([], 0.0)) is .Err(.NoTracks)
+    let caption = MuxTrack { kind: .Subtitle, codec: .Srt, timescale: 1000 }
+    assert (try Muxer.new([sound_config(), move caption], 0.0)) is .Err(.UnsupportedCodec { track: 1, .. })
+    let vorbis = MuxTrack { codec: .Vorbis, ..sound_config() }
+    assert (try Muxer.new([move vorbis], 0.0)) is .Err(.UnsupportedCodec { track: 0, .. })
+    let bare = MuxTrack { codec_private: [], ..picture_config() }
+    assert (try Muxer.new([move bare], 0.0)) is .Err(.BadCodecConfig { track: 0, .. })
+    let still = MuxTrack { timescale: 0, ..picture_config() }
+    assert (try Muxer.new([move still], 0.0)) is .Err(.InvalidOption { .. })
+
+    let m = Muxer.new([picture_config()], 0.0)?
+    let one = Packet { track: 0, pts: 0, duration: .Some(3000), key: true, data: [1] }
+    assert (try m.fragment(1, [])) is .Err(.EmptyFragment)
+    assert (try m.fragment(1, [Packet { track: 1, ..one.clone() }])) is .Err(.NoSuchTrack { track: 1 })
+    assert (try m.fragment(1, [Packet { pts: -90_000, ..one.clone() }])) is .Err(.InvalidPacket { .. })
+    assert (try m.fragment(1, [Packet { duration: .None, ..one.clone() }])) is .Err(.InvalidPacket { .. })
+    assert (try m.fragment(1, [one.clone(), Packet { dts: .Some(5), ..one.clone() }])) is .Err(.InvalidPacket { .. })
+    let late = Packet { dts: .Some(9000), pts: 9000, ..one.clone() }
+    let early = Packet { dts: .Some(3000), pts: 3000, ..one.clone() }
+    assert (try m.fragment(1, [move late, move early])) is .Err(.InvalidPacket { .. })
+    assert (try m.fragment(1, [one.clone()])).is_ok()
+}
+
+test "an H.264 High profile header without its extension is still used" {
+    let config = avc_config([1, 100, 0, 40, 3, 1, 0, 2, 7, 8, 1, 0, 1, 9])
+    let .Some(found) = config else {
+        assert false
+        return
+    }
+    assert found.name == "avc1.640028"
+    assert found.data == [1, 100, 0, 40, 0xff, 0xe1, 0, 2, 7, 8, 1, 0, 1, 9]
+    assert avc_config([1, 100, 0, 40, 3, 1, 0, 9, 7]).is_none()
+}
+
+test "the playlist lists every segment" {
+    provide { Source.Memory(example([element(TRACKS, video_entry())])) } {
+        let r = Remuxer.new(open()?, RemuxOptions {})?
+        let text = r.playlist(PlaylistOptions { init: "a.mp4", prefix: "s", suffix: ".m4s" })?
+        assert text.starts_with("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n")
+        assert text.contains("#EXT-X-MAP:URI=\"a.mp4\"\n") && text.contains("#EXTINF:10.000000,\ns1.m4s\n")
+        assert text.ends_with("#EXT-X-ENDLIST\n") && !text.contains("s3.m4s")
+        assert (try r.playlist(PlaylistOptions { init: "a\".mp4" })) is .Err(.InvalidOption { .. })
+    }
+}

@@ -1,0 +1,176 @@
+namespace remux
+
+priv fn mp4_codec(kind: str) -> Codec {
+    match kind {
+        "avc1" | "avc3" => .H264,
+        "hvc1" | "hev1" | "dvh1" | "dvhe" => .Hevc,
+        "av01" => .Av1,
+        "vp08" => .Vp8,
+        "vp09" => .Vp9,
+        "mp4v" => .Mpeg4,
+        ".mp3" => .Mp3,
+        "ac-3" => .Ac3,
+        "ec-3" => .Eac3,
+        "Opus" => .Opus,
+        "fLaC" => .Flac,
+        "alac" => .Alac,
+        "dtsc" | "dtsh" | "dtsl" | "dtse" => .Dts,
+        "mlpa" => .TrueHd,
+        "sowt" | "twos" | "in24" | "in32" | "fl32" | "fl64" | "lpcm" | "ipcm" | "fpcm" | "raw " => .Pcm,
+        "tx3g" => .MovText,
+        "wvtt" => .WebVtt,
+        _ => .Other,
+    }
+}
+
+// Reads a sample entry: codec, setup data, dimensions and sound format.
+priv fn read_entry(bytes: [u8], entry: Part, start: u64, mut track: Track) {
+    let kind = std.text.from_utf8_lossy(bytes[start + 4..start + 8])
+    track.codec = mp4_codec(kind)
+    track.codec_id = move kind
+    let whole = bytes[start..entry.to].to_vec()
+    track.sample_entry = .Some(move whole)
+    let children = Part { kind: 0, from: entry.to, to: entry.to }
+    if track.kind is .Video {
+        track.width = narrow(number_at(bytes, entry, 24, 2) ?? 0)
+        track.height = narrow(number_at(bytes, entry, 26, 2) ?? 0)
+        track.bit_depth = 0
+        children.from = std.num.min(entry.from + 78, entry.to)
+        if find_part(bytes, children, "colr") is .Some(colr) { track.color = read_colr(bytes, colr) }
+        if find_part(bytes, children, "pasp") is .Some(pasp) {
+            let across = number_at(bytes, pasp, 0, 4) ?? 0
+            let down = number_at(bytes, pasp, 4, 4) ?? 0
+            if across > 0 && down > 0 {
+                track.display_width = narrow(scale(track.width.to_u64(), across, down))
+                track.display_height = track.height
+            }
+        }
+    } else if track.kind is .Audio {
+        let version = number_at(bytes, entry, 8, 2) ?? 0
+        track.channels = narrow(number_at(bytes, entry, 16, 2) ?? 0)
+        track.bit_depth = narrow(number_at(bytes, entry, 18, 2) ?? 0)
+        track.sample_rate = narrow(number_at(bytes, entry, 24, 2) ?? 0)
+        let skip: u64 = 28
+        if version == 1 { skip = 44 }
+        if version == 2 {
+            skip = 64
+            let rate = std.f64.from_bits(number_at(bytes, entry, 32, 8) ?? 0)
+            track.sample_rate = if rate.is_finite() { rate.round().to_u32() } else { 0 }
+            track.channels = narrow(number_at(bytes, entry, 40, 4) ?? 0)
+            track.bit_depth = narrow(number_at(bytes, entry, 48, 4) ?? 0)
+        }
+        children.from = std.num.min(entry.from + skip, entry.to)
+        // QuickTime wraps the setup boxes once more, and only its layouts have a version.
+        if find_part(bytes, children, "wave") is .Some(wave) { children = wave }
+        if version != 0 { track.sample_entry = .None }
+        if find_part(bytes, children, "pcmC") is .Some(pcm) { track.bit_depth = narrow(number_at(bytes, pcm, 5, 1) ?? 0) }
+        match track.codec_id {
+            "in24" => track.bit_depth = 24,
+            "in32" | "fl32" => track.bit_depth = 32,
+            "fl64" => track.bit_depth = 64,
+            _ => {}
+        }
+    } else {
+        children.from = std.num.min(entry.from + 8, entry.to)
+    }
+    if track.display_width == 0 { track.display_width = track.width }
+    if track.display_height == 0 { track.display_height = track.height }
+    read_setup(bytes, entry, children, mut track)
+}
+
+priv fn read_setup(bytes: [u8], entry: Part, children: Part, mut track: Track) {
+    let raw = track.codec_private.clone()
+    match track.codec {
+        .H264 => raw = box_body(bytes, children, "avcC", 0),
+        .Hevc => raw = box_body(bytes, children, "hvcC", 0),
+        .Av1 => raw = box_body(bytes, children, "av1C", 0),
+        .Vp9 => {
+            let v = box_body(bytes, children, "vpcC", 4)
+            if v.len() >= 3 { raw = [1, 1, v[0], 2, 1, v[1], 3, 1, v[2] >> 4, 4, 1, v[2] >> 1 & 7] }
+        }
+        .Opus => raw = opus_head(box_body(bytes, children, "dOps", 0)) ?? [],
+        .Flac => {
+            let blocks = box_body(bytes, children, "dfLa", 4)
+            if !blocks.is_empty() {
+                raw = b"fLaC"
+                raw.push_bytes(blocks)
+            }
+        }
+        .Ac3 => raw = box_body(bytes, children, "dac3", 0),
+        .Eac3 => raw = box_body(bytes, children, "dec3", 0),
+        .Alac => raw = box_body(bytes, children, "alac", 4),
+        .WebVtt => raw = box_body(bytes, children, "vttC", 0),
+        .MovText => raw = bytes[children.from..children.to].to_vec(),
+        _ => {}
+    }
+    let esds = box_body(bytes, children, "esds", 4)
+    if !esds.is_empty() { read_esds(esds, mut track, mut raw) }
+    if track.codec is .Aac && aac_config(raw) is .Some(setup) && track.sample_rate == 0 { track.sample_rate = setup.rate.to_u32() }
+    track.codec_private = move raw
+}
+
+priv fn box_body(bytes: [u8], inside: Part, kind: str, skip: u64) -> Vec<u8> {
+    let .Some(part) = find_part(bytes, inside, kind) else { return [] }
+    if part.to - part.from < skip { return [] }
+    bytes[part.from + skip..part.to].to_vec()
+}
+
+priv fn read_colr(bytes: [u8], colr: Part) -> Option<Color> {
+    let kind = number_at(bytes, colr, 0, 4)?.to_u32()
+    if kind != fourcc("nclx") && kind != fourcc("nclc") { return .None }
+    .Some(Color {
+        primaries: number_at(bytes, colr, 4, 2)?.to_u16(),
+        transfer: number_at(bytes, colr, 6, 2)?.to_u16(),
+        matrix: number_at(bytes, colr, 8, 2)?.to_u16(),
+        full_range: kind == fourcc("nclx") && (number_at(bytes, colr, 10, 1) ?? 0) & 0x80 != 0,
+    })
+}
+
+@derive(Copy)
+priv struct Descriptor {
+    tag: u8
+    from: u64
+    to: u64
+}
+
+priv fn descriptor_at(bytes: [u8], at: u64, end: u64) -> Option<Descriptor> {
+    if at >= end { return .None }
+    let tag = bytes[at]
+    let pos = at + 1
+    let size: u64 = 0
+    for _ in 0..4 {
+        if pos >= end { return .None }
+        let b = bytes[pos].to_u64()
+        pos += 1
+        size = size << 7 | b & 0x7f
+        if b & 0x80 == 0 { break }
+    }
+    .Some(Descriptor { tag, from: pos, to: pos + std.num.min(size, end - pos) })
+}
+
+// ES descriptor > decoder config > AudioSpecificConfig.
+priv fn read_esds(bytes: [u8], mut track: Track, mut raw: Vec<u8>) {
+    let .Some(es) = descriptor_at(bytes, 0, bytes.len()) else { return }
+    if es.tag != 3 || es.to - es.from < 3 { return }
+    let flags = bytes[es.from + 2]
+    let at = es.from + 3
+    if flags & 0x80 != 0 { at += 2 }
+    if flags & 0x40 != 0 { at += 1 + if at < es.to { bytes[at].to_u64() } else { 0 } }
+    if flags & 0x20 != 0 { at += 2 }
+    let .Some(config) = descriptor_at(bytes, at, es.to) else { return }
+    if config.tag != 4 || config.to - config.from < 13 { return }
+    let object = bytes[config.from]
+    match object {
+        0x40 | 0x66 | 0x67 | 0x68 => track.codec = .Aac,
+        0x69 | 0x6b => track.codec = .Mp3,
+        0x20 => track.codec = .Mpeg4,
+        0xa5 => track.codec = .Ac3,
+        0xa6 => track.codec = .Eac3,
+        0xa9 => track.codec = .Dts,
+        0xdd => track.codec = .Vorbis,
+        _ => track.codec = .Other,
+    }
+    if descriptor_at(bytes, config.from + 13, config.to) is .Some(setup) && setup.tag == 5 {
+        raw = bytes[setup.from..setup.to].to_vec()
+    }
+}

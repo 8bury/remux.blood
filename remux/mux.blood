@@ -1,0 +1,316 @@
+namespace remux
+
+/// What the muxer needs to know about a track. [[MuxTrack.of]] fills it in from a demuxed track.
+/// For packets of your own, set at least `kind`, `codec`, `codec_private`, `timescale` and the
+/// picture size or the sound format.
+@derive(Eq, Show)
+pub struct MuxTrack {
+    pub kind: TrackKind
+    pub codec: Codec
+    /// Setup data for the decoder, laid out as described at [[Track]].
+    pub codec_private: Vec<u8> = []
+    /// Ticks per second of this track's packet times.
+    pub timescale: u32
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// The shape to show the picture in. Zero means square pixels.
+    pub display_width: u32 = 0
+    pub display_height: u32 = 0
+    pub color: Option<Color> = .None
+    pub sample_rate: u32 = 0
+    pub channels: u32 = 0
+    pub language: str = "und"
+    pub title: str = ""
+    /// Whether players should start with this track. If no track of a kind is, the first one is.
+    pub default: bool = true
+    /// Ticks added to every time in the file and hidden again with an edit list. This makes room
+    /// for packets that come before time zero, such as encoder delay.
+    pub lead: u64 = 0
+    /// For packets without a decode time. They are decoded in the order given, at their sorted
+    /// presentation times less this many ticks. Use the longest wait that B-frames cause, and
+    /// add it to `lead` as well.
+    pub reorder: u64 = 0
+    /// A complete MP4 sample entry to use instead of building one, for codecs this package cannot
+    /// describe itself.
+    pub sample_entry: Option<Vec<u8>> = .None
+}
+
+/// A copy of what the demuxer found. The timescale is `time_base.den`: if `time_base.num` is not 1,
+/// packet times have to be converted.
+pub fn MuxTrack.of(t: Track) -> MuxTrack {
+    MuxTrack {
+        kind: t.kind,
+        codec: t.codec,
+        codec_private: t.codec_private.clone(),
+        timescale: t.time_base.den,
+        width: t.width,
+        height: t.height,
+        display_width: t.display_width,
+        display_height: t.display_height,
+        color: t.color,
+        sample_rate: t.sample_rate,
+        channels: t.channels,
+        language: t.language.clone(),
+        title: t.title.clone() ?? "",
+        default: t.default,
+        sample_entry: t.sample_entry.clone(),
+    }
+}
+
+/// Writes fragmented MP4: one init segment and any number of media fragments. It keeps nothing
+/// between calls, so fragments can be made in any order.
+pub struct Muxer {
+    priv tracks: Vec<MuxTrack>
+    priv entries: Vec<Vec<u8>>
+    priv names: Vec<str>
+    priv duration: f64
+}
+
+/// Checks that every track can be written. Tracks get the MP4 track ids 1, 2, 3 and so on. Give
+/// `duration` in seconds if it is known, or 0.
+pub fn Muxer.new(move tracks: Vec<MuxTrack>, duration: f64) -> Muxer fails { Error } {
+    if tracks.is_empty() { fail .NoTracks }
+    if tracks.len() > MAX_TRACKS { fail .LimitExceeded { what: "more than $MAX_TRACKS tracks" } }
+    let entries: Vec<Vec<u8>> = []
+    let names: Vec<str> = []
+    for i in 0..tracks.len() {
+        let (entry, name) = track_entry(tracks[i], i)?
+        entries.push(move entry)
+        names.push(move name)
+    }
+    Muxer { tracks: move tracks, entries: move entries, names: move names, duration }
+}
+
+/// Whether [[Muxer]] can write this track to MP4, as far as its header tells. AC-3 and E-AC-3
+/// tracks from Matroska still need `codec_private`, which [[Remuxer]] works out from a packet.
+pub fn Track.can_mux(t: Track) -> bool {
+    match (try track_entry(MuxTrack.of(t), t.index)) {
+        .Ok(_) => true,
+        .Err(e) => e is .BadCodecConfig { .. } && t.codec_private.is_empty() && (t.codec is .Ac3 | .Eac3 | .Vp9),
+    }
+}
+
+/// The codec's name in the `codecs` parameter of a MIME type (RFC 6381), such as `avc1.64001f`.
+/// `.None` when it has no such name or cannot go into MP4.
+pub fn Track.codec_name(t: Track) -> Option<str> {
+    let (_, name) = (try track_entry(MuxTrack.of(t), t.index)).ok()?
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+priv fn encrypted(kind: str) -> bool { kind == "encv" || kind == "enca" || kind == "drmi" || kind == "drms" }
+
+priv fn plain_name(codec: Codec) -> str {
+    match codec {
+        .Ac3 => "ac-3",
+        .Eac3 => "ec-3",
+        .Alac => "alac",
+        .Vp8 => "vp08",
+        .Mpeg4 => "mp4v.20",
+        _ => "",
+    }
+}
+
+priv fn track_config(t: MuxTrack) -> Option<Config> {
+    match t.codec {
+        .H264 => avc_config(t.codec_private),
+        .Hevc => hevc_config(t.codec_private),
+        .Av1 => av1_config(t.codec_private),
+        .Vp9 => vp9_config(t.codec_private, t.color),
+        .Aac => aac_sound(t.codec_private, t.sample_rate, t.channels),
+        .Mp3 => .Some(Config { kind: "mp4a", box: "esds", data: elementary(0x6b, .None), name: "mp4a.6b" }),
+        .Opus => opus_config(t.codec_private),
+        .Flac => flac_config(t.codec_private),
+        .Ac3 if t.codec_private.len() == 3 => .Some(Config { kind: "ac-3", box: "dac3", data: t.codec_private.clone(), name: "ac-3" }),
+        .Eac3 if t.codec_private.len() >= 5 => .Some(Config { kind: "ec-3", box: "dec3", data: t.codec_private.clone(), name: "ec-3" }),
+        _ => .None,
+    }
+}
+
+// The sample entry of a track and its codec name.
+priv fn track_entry(t: MuxTrack, index: u64) -> (Vec<u8>, str) fails { Error } {
+    let codec = "${t.codec}"
+    if codec.starts_with("Codec.") { codec = codec[6..].clone() }
+    if !(t.kind is .Video | .Audio) { fail .UnsupportedCodec { track: index, codec } }
+    let known = t.codec is .H264 | .Hevc | .Av1 | .Vp9 | .Aac | .Mp3 | .Opus | .Flac | .Ac3 | .Eac3
+    if !known && t.sample_entry.is_none() { fail .UnsupportedCodec { track: index, codec } }
+    if t.timescale == 0 { fail .InvalidOption { reason: "track $index has a timescale of zero" } }
+    if t.lead > MAX_TIME.to_u64() || t.reorder > MAX_TIME.to_u64() { fail .InvalidOption { reason: "the lead of track $index is too long" } }
+    if t.kind is .Video && (t.width == 0 || t.height == 0 || t.width > 0xffff || t.height > 0xffff) {
+        fail .BadCodecConfig { track: index, codec }
+    }
+    if t.codec_private.len() > MAX_HEADER_BYTES { fail .BadCodecConfig { track: index, codec } }
+    let config = track_config(t)
+    if t.sample_entry is .Some(entry) {
+        if part_at(entry, 0, entry.len()) is .Some(whole) && whole.to == entry.len() && whole.from == 8 {
+            let kind = std.text.from_utf8_lossy(entry[4..8])
+            if t.codec is .Pcm || encrypted(kind) { fail .UnsupportedCodec { track: index, codec: kind } }
+            let name = match config {
+                .Some(c) => c.name.clone(),
+                .None => plain_name(t.codec),
+            }
+            // `avc3` and `hev1` differ from the usual types in where the parameter sets may be.
+            if name.len() > 4 && (kind == "avc3" || kind == "hev1") { name = "$kind${name[4..]}" }
+            return (entry.clone(), name)
+        }
+        fail .BadCodecConfig { track: index, codec }
+    }
+    let .Some(found) = config else { fail .BadCodecConfig { track: index, codec } }
+    (if t.kind is .Video { visual_entry(found, t) } else { sound_entry(found, t) }, found.name.clone())
+}
+
+/// The MIME type of the output with its codecs, as `MediaSource.isTypeSupported` and HLS
+/// playlists want it.
+pub fn Muxer.mime(m: Muxer) -> str {
+    let kind = if m.tracks.any({ t => t.kind is .Video }) { "video" } else { "audio" }
+    let codecs = m.codecs()
+    if codecs.is_empty() { "$kind/mp4" } else { "$kind/mp4; codecs=\"$codecs\"" }
+}
+
+/// The codec names of all tracks, each once, separated by `, `.
+pub fn Muxer.codecs(m: Muxer) -> str {
+    let out: Vec<str> = []
+    for name in m.names { if !name.is_empty() && !out.contains(name) { out.push(name.clone()) } }
+    std.text.join(out, ", ")
+}
+
+/// The init segment: `ftyp` and `moov`. It goes before the first fragment.
+pub fn Muxer.init(m: Muxer) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let ftyp = open_box(mut out, "ftyp")
+    out.push_str("iso5")
+    out.push_u32_be(0)
+    out.push_str("iso5iso6mp41")
+    close_box(mut out, ftyp)
+    let moov = open_box(mut out, "moov")
+    let mvhd = open_box(mut out, "mvhd")
+    put_words(mut out, [0, 0, 0, 1000, 0, 0x10000, 0x01000000, 0, 0])
+    put_matrix(mut out)
+    put_words(mut out, [0, 0, 0, 0, 0, 0, m.tracks.len().to_u32() + 1])
+    close_box(mut out, mvhd)
+    for i in 0..m.tracks.len() {
+        let kind = m.tracks[i].kind
+        let first = m.tracks.find_index { t => t.kind == kind }
+        let chosen = m.tracks.any { t => t.kind == kind && t.default }
+        let enabled = if chosen { m.tracks[i].default } else { first == .Some(i) }
+        put_trak(mut out, i.to_u32() + 1, m.tracks[i], enabled, m.entries[i])
+    }
+    let mvex = open_box(mut out, "mvex")
+    if m.duration > 0.0 {
+        let mehd = open_box(mut out, "mehd")
+        out.push_u32_be(0x01000000)
+        out.push_u64_be(TimeBase.per_second(1000).ticks(m.duration).to_u64())
+        close_box(mut out, mehd)
+    }
+    for i in 0..m.tracks.len() { put_box(mut out, "trex", [0, i.to_u32() + 1, 1, 0, 0, 0]) }
+    close_box(mut out, mvex)
+    close_box(mut out, moov)
+    out
+}
+
+priv const MAX_FRAGMENT_BYTES: u64 = 0x70000000
+
+/// One media fragment: a `moof` and its `mdat`.
+///
+/// `Packet.track` is the position of the track in the list given to [[Muxer.new]], and times are in
+/// that track's timescale. The packets of a track must be in decode order. The tracks can be mixed
+/// in any way. To be playable from its start, a fragment should begin with a keyframe on every
+/// video track. `sequence` should grow by one from fragment to fragment, starting at 1.
+///
+/// Each packet lasts until the next one of its track is decoded. The last one uses its own
+/// `duration`, or else what its codec or the packet before it suggests.
+pub fn Muxer.fragment(m: Muxer, sequence: u32, packets: [Packet]) -> Vec<u8> fails { Error } {
+    let runs: Vec<Run> = []
+    let total: u64 = 0
+    for i in 0..m.tracks.len() {
+        let chosen: Vec<u64> = []
+        for n in 0..packets.len() {
+            if packets[n].track == i {
+                chosen.push(n)
+                total += packets[n].data.len()
+            }
+        }
+        if total > MAX_FRAGMENT_BYTES { fail .LimitExceeded { what: "a fragment of more than 1.75 GiB" } }
+        if !chosen.is_empty() { runs.push(track_run(m.tracks[i], i, packets, chosen)?) }
+    }
+    for n in 0..packets.len() {
+        if packets[n].track >= m.tracks.len() { fail .NoSuchTrack { track: packets[n].track } }
+    }
+    if runs.is_empty() { fail .EmptyFragment }
+    let out: Vec<u8> = Vec.with_capacity(total + packets.len() * 16 + runs.len() * 128 + 64)
+    let moof = open_box(mut out, "moof")
+    put_box(mut out, "mfhd", [0, sequence])
+    let places: Vec<u64> = []
+    for run in runs { places.push(put_run(mut out, run)) }
+    close_box(mut out, moof)
+    let start = out.len() + 8
+    for i in 0..runs.len() {
+        out.put_u32_be(places[i], start.to_u32())
+        start += runs[i].bytes
+    }
+    let mdat = open_box(mut out, "mdat")
+    for run in runs {
+        for n in 0..packets.len() {
+            if packets[n].track + 1 == run.id.to_u64() { out.push_bytes(packets[n].data) }
+        }
+    }
+    close_box(mut out, mdat)
+    out
+}
+
+priv fn track_run(t: MuxTrack, index: u64, packets: [Packet], chosen: Vec<u64>) -> Run fails { Error } {
+    let lead = t.lead.to_i64()
+    let shown: Vec<i64> = Vec.with_capacity(chosen.len())
+    let decoded: Vec<i64> = Vec.with_capacity(chosen.len())
+    let given = packets[chosen[0]].dts.is_some()
+    for n in chosen {
+        shown.push(clamp_time(packets[n].pts) + lead)
+        if packets[n].dts.is_some() != given { fail .InvalidPacket { track: index, reason: "only some packets have a decode time" } }
+        if packets[n].dts is .Some(dts) { decoded.push(clamp_time(dts) + lead) }
+    }
+    if !given {
+        decoded = decode_times(shown, t.reorder.to_i64())
+        // Where B-frames wait for longer than `reorder`, nothing may still be decoded after it is shown.
+        let latest = std.i64.MAX
+        for n in 0..shown.len() {
+            let i = shown.len() - 1 - n
+            latest = std.num.min(latest - 1, shown[i])
+            decoded[i] = std.num.min(decoded[i], latest)
+        }
+    }
+    let pieces: Vec<Piece> = Vec.with_capacity(chosen.len())
+    let bytes: u64 = 0
+    for i in 0..chosen.len() {
+        let n = chosen[i]
+        if decoded[i] < 0 { fail .InvalidPacket { track: index, reason: "a packet comes before the start: give the track a longer lead" } }
+        let duration: i64 = if i + 1 < chosen.len() { decoded[i + 1] - decoded[i] } else { last_duration(t, packets[n], pieces, index)? }
+        if duration < 0 { fail .InvalidPacket { track: index, reason: "decode times go backwards" } }
+        if duration > 0xffffffff { fail .InvalidPacket { track: index, reason: "the gap between two packets is too long" } }
+        let shift = shown[i] - decoded[i]
+        if shift > std.i32.MAX.to_i64() || shift < std.i32.MIN.to_i64() {
+            fail .InvalidPacket { track: index, reason: "presentation and decode times are too far apart" }
+        }
+        let size = packets[n].data.len()
+        bytes += size
+        pieces.push(Piece { duration: duration.to_u32(), size: size.to_u32(), key: packets[n].key, shift: shift.to_i32() })
+    }
+    Run { id: index.to_u32() + 1, base: decoded[0].to_u64(), pieces: move pieces, bytes }
+}
+
+priv fn last_duration(t: MuxTrack, p: Packet, before: Vec<Piece>, index: u64) -> i64 fails { Error } {
+    if p.duration is .Some(own) { return std.num.min(own, MAX_TIME.to_u64()).to_i64() }
+    if packet_length(t.codec, t.codec_private, p.data) is .Some(length) && length.rate > 0 {
+        return scale(length.samples, t.timescale.to_u64(), length.rate).to_i64()
+    }
+    if before.is_empty() { fail .InvalidPacket { track: index, reason: "a packet on its own needs a duration" } }
+    before[before.len() - 1].duration.to_i64()
+}
+
+// Decode times for packets in decode order that only have presentation times: the same times,
+// sorted and strictly growing, moved ahead by `reorder`.
+priv fn decode_times(shown: Vec<i64>, reorder: i64) -> Vec<i64> {
+    let out = shown.clone()
+    out.sort()
+    for i in 1..out.len() { out[i] = std.num.max(out[i], out[i - 1] + 1) }
+    for i in 0..out.len() { out[i] -= reorder }
+    out
+}

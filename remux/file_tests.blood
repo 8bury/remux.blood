@@ -1,0 +1,325 @@
+namespace remux
+
+// Builds small files by hand, so the tests need no fixtures.
+
+priv fn id_bytes(id: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for shift in [24u64, 16, 8, 0] {
+        if id >> shift != 0 { out.push((id >> shift & 0xff).to_u8()) }
+    }
+    out
+}
+
+priv fn element(id: u64, body: [u8]) -> Vec<u8> {
+    let out = id_bytes(id)
+    out.push_u64_be(1u64 << 56 | body.len())
+    out.push_bytes(body)
+    out
+}
+
+priv fn number(id: u64, value: u64) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u64_be(value)
+    element(id, body)
+}
+
+priv fn join(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+priv fn words(id: u64, value: str) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_str(value)
+    element(id, bytes)
+}
+
+priv fn avc_setup() -> Vec<u8> { [1, 66, 0, 30, 0xff, 0xe1, 0, 3, 0x67, 66, 0, 1, 0, 2, 0x68, 1] }
+
+priv fn video_entry() -> Vec<u8> {
+    element(0xae, join([
+        number(0xd7, 1), number(0x73c5, 11), number(0x83, 1), words(0x86, "V_MPEG4/ISO/AVC"), element(0x63a2, avc_setup()),
+        element(0xe0, join([number(0xb0, 320), number(0xba, 180)])),
+    ]))
+}
+
+// 48 kHz AAC in stereo.
+priv fn sound_track() -> Vec<u8> {
+    let rate: Vec<u8> = [0x47, 0x3b, 0x80, 0]
+    element(0xae, join([
+        number(0xd7, 2), number(0x73c5, 22), number(0x83, 2), words(0x86, "A_AAC"), element(0x63a2, [0x11, 0x90]),
+        words(0x22b59c, "por"), words(0x536e, "Commentary"), number(0x88, 0), number(0x55aa, 1),
+        element(0xe1, join([element(0xb5, rate), number(0x9f, 2)])),
+    ]))
+}
+
+priv fn caption_track() -> Vec<u8> {
+    element(0xae, join([number(0xd7, 3), number(0x83, 0x11), words(0x86, "S_TEXT/UTF8"), words(0x22b59d, "pt-BR")]))
+}
+
+priv fn odd_track() -> Vec<u8> { element(0xae, join([number(0xd7, 4), number(0x83, 1), words(0x86, "V_FUTURE")])) }
+
+priv fn simple_block(track: u8, at: u16, key: bool, data: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = [0x80 | track]
+    body.push_u16_be(at)
+    body.push(if key { 0x80 } else { 0 })
+    body.push_bytes(data)
+    element(0xa3, body)
+}
+
+priv fn cluster(time: u64, move blocks: Vec<Vec<u8>>) -> Vec<u8> {
+    let parts: Vec<Vec<u8>> = [number(0xe7, time)]
+    for block in move blocks { parts.push(move block) }
+    element(CLUSTER, join(parts))
+}
+
+priv fn matroska(move parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = element(EBML, words(0x4282, "matroska"))
+    out.push_bytes(element(SEGMENT, join(parts)))
+    out
+}
+
+// Three clusters of ten seconds, each a keyframe with one more picture five seconds later.
+priv fn three_clusters() -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for i in 0..3u64 {
+        out.push(cluster(i * 10_000, [simple_block(1, 0, true, [i.to_u8(), 1]), simple_block(1, 5000, false, [i.to_u8(), 2])]))
+    }
+    out
+}
+
+priv fn example(move parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let all = move parts
+    for part in three_clusters() { all.push(part.clone()) }
+    matroska(move all)
+}
+
+test "a file without duration or index is measured by reading it" {
+    provide { Source.Memory(example([element(TRACKS, video_entry())])) } {
+        let media = open()?
+        assert media.duration.is_none() && media.indexed_keyframes(0).is_none()
+        assert media.keyframes(0)? == [0i64, 10_000, 20_000]
+        let r = Remuxer.new(move media, RemuxOptions {})?
+        assert r.segments().len() == 3
+        assert r.segments()[2].start == 20.0
+        assert r.duration() >= 25.0
+    }
+}
+
+test "the duration of the header sets the length of the last segment" {
+    // 30,000 as a 64-bit float.
+    let info = element(INFO, join([number(0x2ad7b1, 1_000_000), element(0x4489, [0x40, 0xdd, 0x4c, 0, 0, 0, 0, 0])]))
+    provide { Source.Memory(example([move info, element(TRACKS, video_entry())])) } {
+        let media = open()?
+        assert media.duration == .Some(30.0)
+        let r = Remuxer.new(move media, RemuxOptions {})?
+        assert r.segments() == [Segment { start: 0.0, duration: 10.0 }, Segment { start: 10.0, duration: 10.0 }, Segment { start: 20.0, duration: 10.0 }]
+        assert (try r.segment(3)) is .Err(.NoSuchSegment { segment: 3 })
+    }
+}
+
+test "every segment holds its own packets and nothing is lost" {
+    provide { Source.Memory(example([element(TRACKS, video_entry())])) } {
+        let r = Remuxer.new(open()?, RemuxOptions { target_duration: 15.0 })?
+        assert r.segments().len() == 2
+        let whole = r.init()
+        for i in 0..2u64 { whole.push_bytes(r.segment(i)?) }
+        provide { Source.Memory(move whole) } {
+            let media = open()?
+            assert media.container is .Mp4 && media.fragmented
+            assert media.tracks[0].width == 320 && media.tracks[0].codec_private == avc_setup()
+            let p = media.packets()
+            for i in 0..6u64 {
+                let .Some(packet) = p.next(media)? else {
+                    assert false
+                    return
+                }
+                assert packet.data == [(i / 2).to_u8(), (i % 2 + 1).to_u8()]
+                assert packet.key == (i % 2 == 0)
+                assert media.tracks[0].time_base.seconds(packet.pts) == i.to_f64() * 5.0
+            }
+            assert p.next(media)?.is_none() && !p.truncated()
+        }
+    }
+}
+
+test "all tracks are described, whatever their codec" {
+    provide { Source.Memory(example([element(TRACKS, join([video_entry(), sound_track(), caption_track(), odd_track()]))])) } {
+        let media = open()?
+        assert media.tracks.len() == 4
+        let video = media.tracks[0].clone()
+        assert video.kind is .Video && video.codec is .H264 && video.width == 320 && video.display_height == 180
+        assert video.default && !video.forced && video.language == "eng" && video.can_mux()
+        assert video.codec_name() == .Some("avc1.42001e")
+        let sound = media.tracks[1].clone()
+        assert sound.kind is .Audio && sound.codec is .Aac && sound.sample_rate == 48_000 && sound.channels == 2
+        assert !sound.default && sound.forced && sound.language == "por" && sound.title == .Some("Commentary")
+        assert sound.codec_name() == .Some("mp4a.40.2")
+        let caption = media.tracks[2].clone()
+        assert caption.kind is .Subtitle && caption.codec is .Srt && caption.language == "pt-BR" && !caption.can_mux()
+        let odd = media.tracks[3].clone()
+        assert odd.codec is .Other && odd.codec_id == "V_FUTURE" && !odd.can_mux()
+        assert (try Remuxer.new(move media, RemuxOptions { tracks: [3] })) is .Err(.UnsupportedCodec { track: 3, .. })
+    }
+}
+
+test "track choices are checked" {
+    provide { Source.Memory(example([element(TRACKS, join([video_entry(), sound_track(), caption_track(), odd_track()]))])) } {
+        assert (try Remuxer.new(open()?, RemuxOptions { tracks: [9] })) is .Err(.NoSuchTrack { track: 9 })
+        assert (try Remuxer.new(open()?, RemuxOptions { tracks: [0, 0] })) is .Err(.InvalidOption { .. })
+        assert (try Remuxer.new(open()?, RemuxOptions { tracks: [0, 3] })) is .Err(.InvalidOption { .. })
+        assert (try Remuxer.new(open()?, RemuxOptions { tracks: [2] })) is .Err(.UnsupportedCodec { track: 2, .. })
+        assert (try Remuxer.new(open()?, RemuxOptions { target_duration: -1.0 })) is .Err(.InvalidOption { .. })
+        // The sound track is empty, so there is nowhere to start.
+        assert (try Remuxer.new(open()?, RemuxOptions { tracks: [1] })) is .Err(.NoKeyframes { track: 1 })
+        assert (try open()?.packets_of([4])) is .Err(.NoSuchTrack { track: 4 })
+    }
+}
+
+test "seeking lands on the keyframe before the time asked for" {
+    provide { Source.Memory(example([element(TRACKS, video_entry())])) } {
+        let media = open()?
+        let p = media.packets()
+        for case in [(-5i64, 0i64), (0, 0), (9_999, 0), (10_000, 10_000), (17_000, 10_000), (999_999, 20_000)] {
+            assert p.seek(media, 0, case.0)? == case.1
+            assert p.next(media)? is .Some(packet) && packet.pts == case.1 && packet.key
+        }
+        assert (try p.seek(media, 1, 0)) is .Err(.NoSuchTrack { track: 1 })
+    }
+}
+
+test "chapters, tags and attachments are read" {
+    let atom = element(CHAPTER_ATOM, join([
+        number(0x91, 5), number(0x92, 9), element(0x80, join([words(0x85, "Opening"), words(0x437c, "por")])),
+        element(CHAPTER_ATOM, join([number(0x91, 6), number(0x98, 1)])),
+    ]))
+    let chapters = element(CHAPTERS, element(0x45b9, atom))
+    let inner = element(SIMPLE_TAG, join([words(0x45a3, "SORT"), words(0x4487, "b")]))
+    let outer = element(SIMPLE_TAG, join([words(0x45a3, "ARTIST"), words(0x4487, "Nobody"), move inner]))
+    let tags = element(TAGS, element(0x7373, join([element(0x63c0, number(0x63c5, 11)), move outer])))
+    let attached = element(0x61a7, join([words(0x466e, "font.ttf"), words(0x4660, "font/ttf"), number(0x46ae, 7), element(0x465c, [1, 2, 3])]))
+    let files = element(ATTACHMENTS, attached)
+    provide { Source.Memory(example([element(TRACKS, video_entry()), move chapters, move tags, move files])) } {
+        let media = open()?
+        assert media.chapters == [
+            Chapter { start_ns: 5, end_ns: .Some(9), title: "Opening", language: "por" },
+            Chapter { start_ns: 6, language: "eng", depth: 1, hidden: true },
+        ]
+        assert media.tags == [
+            Tag { name: "ARTIST", value: "Nobody", target: .Track(0) },
+            Tag { name: "ARTIST/SORT", value: "b", target: .Track(0) },
+        ]
+        assert media.attachments.len() == 1 && media.attachments[0].name == "font.ttf" && media.attachments[0].uid == 7
+        assert media.attachment(0)? == [1, 2, 3]
+        assert (try media.attachment(1)) is .Err(.NoSuchAttachment { attachment: 1 })
+    }
+}
+
+test "captions keep their text and length" {
+    let block: Vec<u8> = [0x83, 0, 100, 0]
+    block.push_str("Olá")
+    let group = element(0xa0, join([element(0xa1, block), number(0x9b, 1500)]))
+    provide { Source.Memory(matroska([element(TRACKS, caption_track()), cluster(2000, [move group])])) } {
+        let media = open()?
+        let p = media.packets()
+        let .Some(packet) = p.next(media)? else {
+            assert false
+            return
+        }
+        assert packet.pts == 2100 && packet.duration == .Some(1500) && packet.key
+        assert std.text.from_utf8_lossy(packet.data) == "Olá"
+    }
+}
+
+test "every lacing splits a block into its frames" {
+    let sizes: [u64; 3] = [300, 2, 5]
+    for lacing in 1..=3u8 {
+        let block: Vec<u8> = [0x82, 0xff, 0xff, lacing << 1, 2]
+        if lacing == 1 { block.push_bytes([255, 45, 2]) }
+        if lacing == 3 { block.push_bytes([0x41, 0x2c, 0x5e, 0xd5]) }
+        for i in 0..3u64 {
+            let size = if lacing == 2 { 4 } else { sizes[i] }
+            for _ in 0..size { block.push(i.to_u8()) }
+        }
+        provide { Source.Memory(matroska([element(TRACKS, sound_track()), cluster(1000, [element(0xa3, block)])])) } {
+            let media = open()?
+            let p = media.packets()
+            for i in 0..3u64 {
+                let .Some(packet) = p.next(media)? else {
+                    assert false
+                    return
+                }
+                // 1024 samples at 48 kHz are 21 1/3 ms.
+                assert packet.track == 0 && packet.pts == [999i64, 1020, 1042][i] && !packet.key
+                assert packet.data.len() == if lacing == 2 { 4 } else { sizes[i] }
+                assert packet.data.all({ b => b == i.to_u8() })
+            }
+            assert p.next(media)?.is_none() && !p.truncated()
+        }
+    }
+    assert lace_sizes([2, 200, 255], 1).is_none()
+    assert lace_sizes([], 1).is_none()
+}
+
+test "a cut off file gives the packets it still has" {
+    let bytes = example([element(TRACKS, video_entry())])
+    bytes.truncate(bytes.len() - 3)
+    provide { Source.Memory(move bytes) } {
+        let media = open()?
+        let p = media.packets()
+        let count: u64 = 0
+        while p.next(media)?.is_some() { count += 1 }
+        assert count == 5 && p.truncated()
+    }
+}
+
+test "sizes larger than the file do no harm" {
+    // A block inside a cluster inside a segment, each claiming to be huge.
+    let huge: Vec<u8> = [0x01, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    let bytes = element(EBML, [])
+    bytes.push_bytes(id_bytes(SEGMENT))
+    bytes.push_bytes(huge)
+    bytes.push_bytes(element(TRACKS, video_entry()))
+    bytes.push_bytes(id_bytes(CLUSTER))
+    bytes.push_bytes(huge)
+    bytes.push_bytes(id_bytes(0xa3))
+    bytes.push_bytes(huge)
+    bytes.push_bytes([0x81, 0, 0, 0x80])
+    provide { Source.Memory(move bytes) } {
+        let media = open()?
+        let p = media.packets()
+        assert p.next(media)?.is_none() && p.truncated()
+        assert (try Remuxer.new(move media, RemuxOptions {})) is .Err(.NoKeyframes { .. })
+    }
+}
+
+test "deeply nested chapters stop at a limit" {
+    let atom = number(0x91, 1)
+    for _ in 0..200u64 { atom = element(CHAPTER_ATOM, atom) }
+    provide { Source.Memory(example([element(TRACKS, video_entry()), element(CHAPTERS, element(0x45b9, atom))])) } {
+        assert open()?.chapters.len() == MAX_DEPTH
+    }
+}
+
+test "damaged files are refused" {
+    let files: Vec<Vec<u8>> = [
+        [],
+        [97, 98, 99],
+        [0, 0, 0, 100, 109, 111, 111, 118],
+        [0, 0, 0, 8, 109, 111, 111, 118],
+        [0, 0, 0, 4, 102, 114, 101, 101],
+        [0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff],
+    ]
+    for file in move files {
+        provide { Source.Memory(move file) } {
+            match (try open()) {
+                .Ok(media) => {
+                    assert media.tracks.is_empty()
+                    assert (try Remuxer.new(move media, RemuxOptions {})) is .Err(.NoTracks)
+                }
+                .Err(e) => assert e is .UnknownContainer | .Malformed { .. },
+            }
+        }
+    }
+}

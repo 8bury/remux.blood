@@ -1,0 +1,462 @@
+namespace remux
+
+// Bits `at..at + count` of `bytes`, at most 32. What lies past the end reads as zero.
+priv fn bits(bytes: [u8], at: u64, count: u64) -> u64 {
+    let out: u64 = 0
+    for i in at..at + count {
+        let byte = i / 8
+        let bit = if byte < bytes.len() { bytes[byte].to_u64() >> (7 - i % 8) & 1 } else { 0 }
+        out = out << 1 | bit
+    }
+    out
+}
+
+// How many samples a packet holds, at `rate` samples per second.
+@derive(Copy, Eq, Show)
+priv struct Length {
+    samples: u64
+    rate: u64
+}
+
+priv fn packet_length(codec: Codec, private: [u8], data: [u8]) -> Option<Length> {
+    match codec {
+        .Aac => {
+            let setup = aac_config(private)?
+            .Some(Length { samples: setup.samples, rate: setup.rate })
+        }
+        .Mp3 => mp3_length(data),
+        .Opus => opus_length(data),
+        .Ac3 => {
+            let rate = ac3_rate(bits(data, 32, 2))?
+            if data.len() < 8 || big_endian(data[..2]) != 0x0b77 { return .None }
+            .Some(Length { samples: 1536, rate })
+        }
+        .Eac3 => {
+            let found = eac3_scan(data)?
+            .Some(Length { samples: found.samples, rate: found.rate })
+        }
+        .Flac => flac_length(private, data),
+        _ => .None,
+    }
+}
+
+priv fn packet_nanos(track: Track, data: [u8]) -> Option<u64> {
+    let length = packet_length(track.codec, track.codec_private, data)?
+    if length.rate == 0 { return .None }
+    .Some(length.samples * 1_000_000_000 / length.rate)
+}
+
+priv const AAC_RATES: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
+@derive(Copy)
+priv struct AacConfig {
+    object: u64
+    rate: u64
+    samples: u64
+}
+
+priv fn aac_config(bytes: [u8]) -> Option<AacConfig> {
+    if bytes.len() < 2 { return .None }
+    let at: u64 = 0
+    let object = aac_object(bytes, mut at)
+    let named = object
+    let rate = aac_rate(bytes, mut at)?
+    at += 4
+    if object == 5 || object == 29 {
+        let _ = aac_rate(bytes, mut at)?
+        object = aac_object(bytes, mut at)
+    }
+    let short = bits(bytes, at, 1) == 1
+    let samples: u64 = match object {
+        1 | 2 | 3 | 4 | 6 | 17 => if short { 960 } else { 1024 },
+        23 | 39 => if short { 480 } else { 512 },
+        _ => 1024,
+    }
+    .Some(AacConfig { object: named, rate, samples })
+}
+
+priv fn aac_object(bytes: [u8], mut at: u64) -> u64 {
+    let object = bits(bytes, at, 5)
+    at += 5
+    if object != 31 { return object }
+    at += 6
+    32 + bits(bytes, at - 6, 6)
+}
+
+priv fn aac_rate(bytes: [u8], mut at: u64) -> Option<u64> {
+    let index = bits(bytes, at, 4)
+    at += 4
+    if index < 13 { return .Some(AAC_RATES[index]) }
+    if index != 15 { return .None }
+    at += 24
+    let rate = bits(bytes, at - 24, 24)
+    if rate == 0 { .None } else { .Some(rate) }
+}
+
+priv fn mp3_length(data: [u8]) -> Option<Length> {
+    if data.len() < 4 || bits(data, 0, 11) != 0x7ff { return .None }
+    let version = bits(data, 11, 2)
+    let index = bits(data, 20, 2)
+    if version == 1 || index == 3 || bits(data, 13, 2) != 1 { return .None }
+    let rates: [u64; 3] = [44100, 48000, 32000]
+    let rate = match version {
+        3 => rates[index],
+        2 => rates[index] / 2,
+        _ => rates[index] / 4,
+    }
+    .Some(Length { samples: if version == 3 { 1152 } else { 576 }, rate })
+}
+
+priv fn opus_length(data: [u8]) -> Option<Length> {
+    if data.is_empty() { return .None }
+    let mode = (data[0] >> 3).to_u64()
+    let tenths: [u64; 4] = [100, 200, 400, 600]
+    let size = if mode < 12 {
+        tenths[mode & 3] * 48 / 10
+    } else if mode < 16 {
+        480u64 << (mode & 1)
+    } else {
+        120u64 << (mode & 3)
+    }
+    let frames: u64 = match data[0] & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => if data.len() < 2 { return .None } else { (data[1] & 0x3f).to_u64() },
+    }
+    if frames == 0 || frames * size > 5760 { return .None }
+    .Some(Length { samples: frames * size, rate: 48_000 })
+}
+
+priv fn flac_info(private: [u8]) -> Option<[u8]> {
+    if private.len() < 42 || private[..4] != b"fLaC" || private[4] & 0x7f != 0 { return .None }
+    .Some(private[8..42])
+}
+
+priv fn flac_length(private: [u8], data: [u8]) -> Option<Length> {
+    let info = flac_info(private)?
+    let rate = bits(info, 80, 20)
+    if data.len() < 6 || rate == 0 || bits(data, 0, 14) != 0x3ffe { return .None }
+    let code = bits(data, 16, 4)
+    let number = std.num.max((~data[4]).leading_zeros().to_u64(), 1)
+    let samples = match code {
+        0 => return .None,
+        1 => 192,
+        6 => bits(data, 32 + number * 8, 8) + 1,
+        7 => bits(data, 32 + number * 8, 16) + 1,
+        c if c < 6 => 576u64 << (c - 2),
+        c => 256u64 << (c - 8),
+    }
+    .Some(Length { samples, rate })
+}
+
+priv fn ac3_rate(code: u64) -> Option<u64> {
+    match code {
+        0 => .Some(48_000),
+        1 => .Some(44_100),
+        2 => .Some(32_000),
+        _ => .None,
+    }
+}
+
+// The contents of `dac3`, from the first bytes of a packet.
+priv fn ac3_config(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 8 || big_endian(data[..2]) != 0x0b77 || bits(data, 32, 2) == 3 || bits(data, 40, 5) > 10 { return .None }
+    let mode = bits(data, 48, 3)
+    let at: u64 = 51
+    if mode & 1 != 0 && mode != 1 { at += 2 }
+    if mode & 4 != 0 { at += 2 }
+    if mode == 2 { at += 2 }
+    let word = bits(data, 32, 2) << 22 | bits(data, 40, 8) << 14 | mode << 11 | bits(data, at, 1) << 10 | bits(data, 34, 5) << 5
+    .Some([(word >> 16).to_u8(), (word >> 8).to_u8(), word.to_u8()])
+}
+
+@derive(Copy)
+priv struct Eac3 {
+    samples: u64
+    rate: u64
+    bytes: u64
+    simple: bool
+}
+
+// Walks the frames of one packet. `simple` means a single programme without dependent streams.
+priv fn eac3_scan(data: [u8]) -> Option<Eac3> {
+    let at: u64 = 0
+    let out = Eac3 { samples: 0, rate: 0, bytes: data.len(), simple: true }
+    while data.len() - at >= 6 {
+        if big_endian(data[at..at + 2]) != 0x0b77 { break }
+        let bit = at * 8
+        let own = bits(data, bit + 16, 2) != 1 && bits(data, bit + 18, 3) == 0
+        if own {
+            let code = bits(data, bit + 32, 2)
+            let blocks: [u64; 4] = [1, 2, 3, 6]
+            let rate = if code == 3 { ac3_rate(bits(data, bit + 34, 2))? / 2 } else { ac3_rate(code)? }
+            if out.rate == 0 { out.rate = rate }
+            out.samples += 256 * if code == 3 { 6 } else { blocks[bits(data, bit + 34, 2)] }
+        } else {
+            out.simple = false
+        }
+        let size = (bits(data, bit + 21, 11) + 1) * 2
+        if size > data.len() - at { break }
+        at += size
+    }
+    if out.rate == 0 { .None } else { .Some(out) }
+}
+
+// The contents of `dec3`. Dependent streams (used for more than 5.1) need more than the first
+// headers tell, so they are refused.
+priv fn eac3_config(data: [u8]) -> Option<Vec<u8>> {
+    let found = eac3_scan(data)?
+    let version = bits(data, 40, 5)
+    if !found.simple || version < 11 || version > 16 { return .None }
+    let kbps = std.num.min(found.bytes * 8 * found.rate / found.samples / 1000, 0x1fff)
+    let head = kbps << 3
+    let body = bits(data, 32, 2) << 22 | version << 17 | bits(data, 36, 4) << 8
+    .Some([(head >> 8).to_u8(), head.to_u8(), (body >> 16).to_u8(), (body >> 8).to_u8(), 0])
+}
+
+// Matroska's VP9 feature list, from the first picture and its size.
+priv fn vp9_private(data: [u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    if data.is_empty() || bits(data, 0, 2) != 2 { return .None }
+    let profile = bits(data, 2, 1) | bits(data, 3, 1) << 1
+    let at: u64 = if profile == 3 { 5 } else { 4 }
+    if bits(data, at, 2) != 0 || bits(data, at + 4, 24) != 0x498342 { return .None }
+    at += 28
+    let depth: u64 = 8
+    if profile >= 2 {
+        depth = if bits(data, at, 1) == 1 { 12 } else { 10 }
+        at += 1
+    }
+    let rgb = bits(data, at, 3) == 7
+    at += if rgb { 3 } else { 4 }
+    let chroma: u64 = 1
+    if rgb {
+        chroma = 3
+    } else if profile & 1 == 1 {
+        let split = bits(data, at, 2)
+        chroma = if split == 3 { 1 } else if split == 2 { 2 } else { 3 }
+    }
+    let level = vp9_level(width.to_u64() * height.to_u64())
+    .Some([1, 1, profile.to_u8(), 2, 1, level, 3, 1, depth.to_u8(), 4, 1, chroma.to_u8()])
+}
+
+// The lowest level that allows the picture size.
+priv fn vp9_level(pixels: u64) -> u8 {
+    let sizes: [u64; 9] = [36_864, 73_728, 122_880, 245_760, 552_960, 983_040, 2_228_224, 8_912_896, 35_651_584]
+    let names: [u8; 9] = [10, 11, 20, 21, 30, 31, 40, 50, 60]
+    for i in 0..9u64 {
+        if pixels <= sizes[i] { return names[i] }
+    }
+    62
+}
+
+// What goes inside a sample entry: its type, the box that sets up the decoder, and the RFC 6381
+// name of the codec.
+priv struct Config {
+    kind: str
+    box: str
+    data: Vec<u8>
+    name: str
+}
+
+priv fn hex_upper(value: u64, width: u64) -> str {
+    let digits = b"0123456789ABCDEF"
+    let out: Vec<u8> = []
+    let started = false
+    for i in 0..16u64 {
+        let left = 15 - i
+        let digit = value >> (left * 4) & 15
+        if digit != 0 || left < width { started = true }
+        if started { out.push(digits[digit]) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn two(value: u8) -> str { if value < 10 { "0$value" } else { "$value" } }
+
+priv fn copy_units(bytes: [u8], mut at: u64, count: u64, mut out: Vec<u8>) -> bool {
+    for _ in 0..count {
+        if bytes.len() - at < 2 { return false }
+        let size = big_endian(bytes[at..at + 2]) + 2
+        if size > bytes.len() - at { return false }
+        out.push_bytes(bytes[at..at + size])
+        at += size
+    }
+    true
+}
+
+priv fn avc_config(bytes: [u8]) -> Option<Config> {
+    if bytes.len() < 7 || bytes[0] != 1 { return .None }
+    let data: Vec<u8> = [1, bytes[1], bytes[2], bytes[3], bytes[4] | 0xfc, bytes[5] | 0xe0]
+    let at: u64 = 6
+    if !copy_units(bytes, mut at, (bytes[5] & 0x1f).to_u64(), mut data) || at >= bytes.len() { return .None }
+    let pictures = bytes[at]
+    data.push(pictures)
+    at += 1
+    if !copy_units(bytes, mut at, pictures.to_u64(), mut data) { return .None }
+    let plain = bytes[1] == 66 || bytes[1] == 77 || bytes[1] == 88
+    if !plain && at < bytes.len() {
+        if bytes.len() - at < 4 { return .None }
+        data.push(bytes[at] | 0xfc)
+        data.push(bytes[at + 1] | 0xf8)
+        data.push(bytes[at + 2] | 0xf8)
+        let extra = bytes[at + 3]
+        data.push(extra)
+        at += 4
+        if !copy_units(bytes, mut at, extra.to_u64(), mut data) { return .None }
+    }
+    .Some(Config { kind: "avc1", box: "avcC", data: move data, name: "avc1.${std.enc.hex_str(bytes[1..4])}" })
+}
+
+priv fn hevc_config(bytes: [u8]) -> Option<Config> {
+    if bytes.len() < 23 || bytes[0] != 1 { return .None }
+    let data: Vec<u8> = []
+    data.push_bytes(bytes[..23])
+    data[13] = data[13] | 0xf0
+    data[15] = data[15] | 0xfc
+    data[16] = data[16] | 0xfc
+    data[17] = data[17] | 0xf8
+    data[18] = data[18] | 0xf8
+    let at: u64 = 23
+    for _ in 0..bytes[22] {
+        if bytes.len() - at < 3 { return .None }
+        data.push(bytes[at] & 0xbf)
+        data.push_bytes(bytes[at + 1..at + 3])
+        let count = big_endian(bytes[at + 1..at + 3])
+        at += 3
+        if !copy_units(bytes, mut at, count, mut data) { return .None }
+    }
+    .Some(Config { kind: "hvc1", box: "hvcC", data: move data, name: hevc_name(bytes) })
+}
+
+priv fn hevc_name(bytes: [u8]) -> str {
+    let space = match bytes[1] >> 6 {
+        1 => "A",
+        2 => "B",
+        3 => "C",
+        _ => "",
+    }
+    let flags = big_endian(bytes[2..6])
+    let compatible: u64 = 0
+    for i in 0..32u64 { compatible = (compatible << 1) | (flags >> i & 1) }
+    let tier = if bytes[1] & 0x20 == 0 { "L" } else { "H" }
+    let last: u64 = 6
+    for i in 6..12u64 {
+        if bytes[i] != 0 { last = i }
+    }
+    let out = "hvc1.$space${bytes[1] & 0x1f}.${hex_upper(compatible, 1)}.$tier${bytes[12]}."
+    for i in 6..=last {
+        if i > 6 { out.push(".") }
+        out.push(hex_upper(bytes[i].to_u64(), 2))
+    }
+    out
+}
+
+priv fn av1_config(bytes: [u8]) -> Option<Config> {
+    if bytes.len() < 4 || bytes[0] != 0x81 { return .None }
+    let data: Vec<u8> = []
+    data.push_bytes(bytes)
+    data[3] = if bytes[3] & 0x10 != 0 { 0x10 | (bytes[3] & 0x0f) } else { 0 }
+    let profile = bytes[1] >> 5
+    let tier = if bytes[2] & 0x80 == 0 { "M" } else { "H" }
+    let depth: u8 = if bytes[2] & 0x40 == 0 { 8 } else if profile == 2 && bytes[2] & 0x20 != 0 { 12 } else { 10 }
+    let name = "av01.$profile.${two(bytes[1] & 0x1f)}$tier.${two(depth)}"
+    .Some(Config { kind: "av01", box: "av1C", data: move data, name: move name })
+}
+
+priv fn vp9_config(bytes: [u8], color: Option<Color>) -> Option<Config> {
+    let profile: Option<u8> = .None
+    let level: u8 = 10
+    let depth: u8 = 8
+    let chroma: u8 = 1
+    let at: u64 = 0
+    while at + 2 <= bytes.len() {
+        let id = bytes[at]
+        let len = bytes[at + 1].to_u64()
+        at += 2
+        if len > bytes.len() - at { break }
+        if len == 1 {
+            match id {
+                1 => profile = .Some(bytes[at]),
+                2 => level = bytes[at],
+                3 => depth = bytes[at],
+                4 => chroma = bytes[at],
+                _ => {}
+            }
+        }
+        at += len
+    }
+    let profile = profile?
+    depth = std.num.max(std.num.min(depth, 12), 8)
+    chroma = std.num.min(chroma, 3)
+    let c = color ?? Color {}
+    let full: u8 = if c.full_range { 1 } else { 0 }
+    let data: Vec<u8> = [1, 0, 0, 0, profile, level, depth << 4 | chroma << 1 | full, c.primaries.to_u8(), c.transfer.to_u8(), c.matrix.to_u8(), 0, 0]
+    .Some(Config { kind: "vp09", box: "vpcC", data: move data, name: "vp09.${two(profile)}.${two(level)}.${two(depth)}" })
+}
+
+// An AudioSpecificConfig for plain AAC-LC.
+priv fn aac_setup(rate: u32, channels: u32) -> Option<Vec<u8>> {
+    let index = AAC_RATES.find_index({ r => r == rate.to_u64() })?.to_u8()
+    if channels == 0 || channels > 8 || channels == 7 { return .None }
+    let layout = if channels == 8 { 7u8 } else { channels.to_u8() }
+    .Some([2u8 << 3 | index >> 1, (index & 1) << 7 | layout << 3])
+}
+
+priv fn aac_sound(private: [u8], rate: u32, channels: u32) -> Option<Config> {
+    let setup = if private.is_empty() { aac_setup(rate, channels)? } else { private.to_vec() }
+    let found = aac_config(setup)?
+    .Some(Config { kind: "mp4a", box: "esds", data: elementary(0x40, .Some(move setup)), name: "mp4a.40.${found.object}" })
+}
+
+// OpusHead stores its numbers in the other byte order than `dOps`.
+priv fn opus_config(head: [u8]) -> Option<Config> {
+    if head.len() < 19 || head[..8] != b"OpusHead" { return .None }
+    let data: Vec<u8> = [0, head[9], head[11], head[10], head[15], head[14], head[13], head[12], head[17], head[16], head[18]]
+    if head[18] != 0 {
+        let end = 21 + head[9].to_u64()
+        if head.len() < end { return .None }
+        data.push_bytes(head[19..end])
+    }
+    .Some(Config { kind: "Opus", box: "dOps", data: move data, name: "opus" })
+}
+
+priv fn opus_head(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 11 { return .None }
+    let out: Vec<u8> = []
+    out.push_str("OpusHead")
+    out.push_bytes([1, data[1], data[3], data[2], data[7], data[6], data[5], data[4], data[9], data[8]])
+    out.push_bytes(data[10..])
+    .Some(move out)
+}
+
+priv fn flac_config(private: [u8]) -> Option<Config> {
+    let info = flac_info(private)?
+    let data: Vec<u8> = [0, 0, 0, 0, 0x80, 0, 0, 34]
+    data.push_bytes(info)
+    .Some(Config { kind: "fLaC", box: "dfLa", data: move data, name: "fLaC" })
+}
+
+priv fn descriptor(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [tag]
+    let len = body.len()
+    let groups: u64 = 1
+    while groups < 4 && len >> (groups * 7) != 0 { groups += 1 }
+    for i in 0..groups {
+        let left = groups - 1 - i
+        let more: u8 = if left > 0 { 0x80 } else { 0 }
+        out.push((len >> (left * 7) & 0x7f).to_u8() | more)
+    }
+    out.push_bytes(body)
+    out
+}
+
+priv fn elementary(object: u8, setup: Option<Vec<u8>>) -> Vec<u8> {
+    let decoder: Vec<u8> = [object, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if setup is .Some(bytes) { decoder.push_bytes(descriptor(5, bytes)) }
+    let body: Vec<u8> = [0, 2, 0]
+    body.push_bytes(descriptor(4, decoder))
+    body.push_bytes(descriptor(6, [2]))
+    let out: Vec<u8> = [0, 0, 0, 0]
+    out.push_bytes(descriptor(3, body))
+    out
+}

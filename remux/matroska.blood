@@ -1,0 +1,452 @@
+namespace remux
+
+priv const SEEK_HEAD: u64 = 0x114d9b74
+priv const INFO: u64 = 0x1549a966
+priv const TRACKS: u64 = 0x1654ae6b
+priv const CLUSTER: u64 = 0x1f43b675
+priv const CUES: u64 = 0x1c53bb6b
+priv const CHAPTERS: u64 = 0x1043a770
+priv const TAGS: u64 = 0x1254c367
+priv const ATTACHMENTS: u64 = 0x1941a469
+priv const SIMPLE_TAG: u64 = 0x67c8
+priv const CHAPTER_ATOM: u64 = 0xb6
+
+priv const MAX_TOP_ELEMENTS: u64 = 4096
+priv const MAX_HEADER_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_CUES_BYTES: u64 = 32 * 1024 * 1024
+priv const MAX_CUES: u64 = 1_000_000
+priv const MAX_TRACKS: u64 = 256
+priv const MAX_ITEMS: u64 = 10_000
+priv const MAX_DEPTH: u64 = 8
+
+// A cue: the raw time of a block, and where its cluster starts.
+@derive(Copy)
+priv struct Cue {
+    time: u64
+    cluster: u64
+    track: Option<u64>
+}
+
+priv struct MkvTrack {
+    number: u64
+    uid: u64
+    delay: i64
+    delay_ns: i64
+    strip: Vec<u8>
+    zlib: bool
+    refused: Option<str>
+}
+
+// Everything known about a Matroska file before reading its clusters.
+priv struct Matroska {
+    start: u64
+    end: u64
+    first_cluster: u64
+    tracks: Vec<MkvTrack>
+    cues: Vec<Cue>
+}
+
+@derive(Copy)
+priv struct Positions {
+    info: Option<u64> = .None
+    tracks: Option<u64> = .None
+    cluster: Option<u64> = .None
+    cues: Option<u64> = .None
+    chapters: Option<u64> = .None
+    tags: Option<u64> = .None
+    attachments: Option<u64> = .None
+}
+
+priv fn note(mut found: Positions, id: u64, at: u64) {
+    match id {
+        INFO => found.info = .Some(found.info ?? at),
+        TRACKS => found.tracks = .Some(found.tracks ?? at),
+        CLUSTER => found.cluster = .Some(found.cluster ?? at),
+        CUES => found.cues = .Some(found.cues ?? at),
+        CHAPTERS => found.chapters = .Some(found.chapters ?? at),
+        TAGS => found.tags = .Some(found.tags ?? at),
+        ATTACHMENTS => found.attachments = .Some(found.attachments ?? at),
+        _ => {}
+    }
+}
+
+priv fn scan_top(mut r: Reader, start: u64, end: u64) -> Positions needs { Source } {
+    let found = Positions {}
+    let listed = Positions {}
+    r.at = start
+    for _ in 0..MAX_TOP_ELEMENTS {
+        let .Some(e) = read_child(mut r, end) else { break }
+        if e.id == SEEK_HEAD {
+            if e.size <= MAX_HEADER_BYTES { read_seek_head(mut r, element_end(e), start, mut listed) }
+        } else {
+            note(mut found, e.id, e.start)
+        }
+        if e.id == CLUSTER { break }
+        r.at = element_end(e)
+    }
+    if found.cluster.is_none() { found.cluster = .Some(listed.cluster ?? start) }
+    // What was seen in place is certain. The seek head only fills in what comes after the clusters.
+    if listed.info is .Some(at) { note(mut found, INFO, at) }
+    if listed.tracks is .Some(at) { note(mut found, TRACKS, at) }
+    if listed.cues is .Some(at) { note(mut found, CUES, at) }
+    if listed.chapters is .Some(at) { note(mut found, CHAPTERS, at) }
+    if listed.tags is .Some(at) { note(mut found, TAGS, at) }
+    if listed.attachments is .Some(at) { note(mut found, ATTACHMENTS, at) }
+    found
+}
+
+priv fn read_seek_head(mut r: Reader, end: u64, start: u64, mut listed: Positions) needs { Source } {
+    while read_child(mut r, end) is .Some(seek) {
+        if seek.id == 0x4dbb {
+            let id: u64 = 0
+            let position: Option<u64> = .None
+            while read_child(mut r, element_end(seek)) is .Some(f) {
+                if f.id == 0x53ab && f.size <= 8 { id = read_uint(mut r, f.size) ?? 0 }
+                if f.id == 0x53ac && f.size <= 8 { position = read_uint(mut r, f.size) }
+                r.at = element_end(f)
+            }
+            if position is .Some(at) { note(mut listed, id, start.saturating_add(at)) }
+        }
+        r.at = element_end(seek)
+    }
+}
+
+priv fn read_section(mut r: Reader, at: Option<u64>, id: u64) -> Option<Fields> needs { Source } {
+    r.at = at?
+    let e = read_element(mut r)?
+    if e.id != id || e.size > MAX_HEADER_BYTES { return .None }
+    let body = read_bytes(mut r, e.size)?
+    .Some(parse_fields(move body))
+}
+
+priv fn open_matroska(mut r: Reader) -> Media needs { Source } fails { Error } {
+    r.at = 0
+    let .Some(ebml) = read_element(mut r) else { fail .Malformed { what: "no EBML header" } }
+    let .Some(head) = read_section(mut r, .Some(0), EBML) else { fail .Malformed { what: "no EBML header" } }
+    r.at = element_end(ebml)
+    let .Some(segment) = read_element(mut r) else { fail .Malformed { what: "no segment" } }
+    if segment.id != SEGMENT { fail .Malformed { what: "no segment" } }
+    let start = segment.body
+    let end = std.num.min(element_end(segment), r.size)
+    let found = scan_top(mut r, start, end)
+    let .Some(entries) = read_section(mut r, found.tracks, TRACKS) else { fail .Malformed { what: "no track list" } }
+    let info = read_section(mut r, found.info, INFO) ?? parse_fields([])
+    let nanos = field_uint(info, 0x2ad7b1) ?? 1_000_000
+    if nanos == 0 || nanos > 0xffffffff { fail .Malformed { what: "impossible timestamp scale" } }
+    let base = TimeBase.new(nanos.to_u32(), 1_000_000_000)
+    let tracks: Vec<Track> = []
+    let private: Vec<MkvTrack> = []
+    for field in entries.list {
+        if field.id != 0xae { continue }
+        if tracks.len() >= MAX_TRACKS { fail .LimitExceeded { what: "more than $MAX_TRACKS tracks" } }
+        let entry = field_fields(entries, field)
+        let (track, own) = read_track(entry, tracks.len(), base)
+        tracks.push(move track)
+        private.push(move own)
+    }
+    let cues = read_cues(mut r, found.cues, start)?
+    let length = (field_float(info, 0x4489) ?? 0.0) * nanos.to_f64() / 1_000_000_000.0
+    let chapters: Vec<Chapter> = []
+    if read_section(mut r, found.chapters, CHAPTERS) is .Some(section) { read_chapters(section, mut chapters) }
+    let tags: Vec<Tag> = []
+    if read_section(mut r, found.tags, TAGS) is .Some(section) { read_tags(section, private, mut tags) }
+    let attachments = read_attachments(mut r, found.attachments, end)
+    check_reader(r)?
+    Media {
+        container: .Matroska,
+        format: field_label(head, 0x4282) ?? "matroska",
+        title: field_label(info, 0x7ba9),
+        muxing_app: field_label(info, 0x4d80),
+        writing_app: field_label(info, 0x5741),
+        duration: if length.is_finite() && length > 0.0 { .Some(length) } else { .None },
+        fragmented: false,
+        tracks: move tracks,
+        chapters: move chapters,
+        tags: move tags,
+        attachments: move attachments,
+        mkv: Matroska {
+            start,
+            end,
+            first_cluster: found.cluster ?? start,
+            tracks: move private,
+            cues: move cues,
+        },
+        mp4: [],
+    }
+}
+
+priv fn mkv_codec(id: str) -> Codec {
+    match id {
+        "V_MPEG4/ISO/AVC" => .H264,
+        "V_MPEGH/ISO/HEVC" => .Hevc,
+        "V_AV1" => .Av1,
+        "V_VP8" => .Vp8,
+        "V_VP9" => .Vp9,
+        "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/AP" => .Mpeg4,
+        "A_AAC" => .Aac,
+        "A_MPEG/L3" => .Mp3,
+        "A_AC3" | "A_AC3/BSID9" | "A_AC3/BSID10" => .Ac3,
+        "A_EAC3" => .Eac3,
+        "A_OPUS" => .Opus,
+        "A_VORBIS" => .Vorbis,
+        "A_FLAC" => .Flac,
+        "A_ALAC" => .Alac,
+        "A_DTS" | "A_DTS/EXPRESS" | "A_DTS/LOSSLESS" => .Dts,
+        "A_TRUEHD" => .TrueHd,
+        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => .Pcm,
+        "S_TEXT/UTF8" | "S_TEXT/ASCII" => .Srt,
+        "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA" => .Ass,
+        "S_TEXT/WEBVTT" | "D_WEBVTT/SUBTITLES" | "D_WEBVTT/CAPTIONS" => .WebVtt,
+        "S_HDMV/PGS" => .Pgs,
+        "S_VOBSUB" => .VobSub,
+        _ => if id.starts_with("A_AAC/") { .Aac } else { .Other },
+    }
+}
+
+priv fn narrow(value: u64) -> u32 { std.num.min(value, 0xffffffff).to_u32() }
+
+priv fn read_track(entry: Fields, index: u64, base: TimeBase) -> (Track, MkvTrack) {
+    let codec_id = field_text(entry, 0x86) ?? ""
+    if codec_id.len() > 64 { codec_id = codec_id[..codec_id.floor_char_boundary(64)].clone() }
+    let kind: TrackKind = match field_uint(entry, 0x83) ?? 0 {
+        1 => .Video,
+        2 => .Audio,
+        0x11 => .Subtitle,
+        _ => .Other,
+    }
+    let delay_ns = std.num.min(field_uint(entry, 0x56aa) ?? 0, MAX_TIME.to_u64()).to_i64()
+    let own = MkvTrack {
+        number: field_uint(entry, 0xd7) ?? 0,
+        uid: field_uint(entry, 0x73c5) ?? 0,
+        delay: NANOS.convert(delay_ns, base),
+        delay_ns,
+        strip: [],
+        zlib: false,
+        refused: .None,
+    }
+    let private = field_bytes(entry, 0x63a2) ?? []
+    let encodings = field_inner(entry, 0x6d80)
+    if !encodings.list.is_empty() { read_encodings(encodings, mut own, mut private) }
+    let tag = field_label(entry, 0x22b59d)
+    let language = if tag is .Some(found) { found } else { field_label(entry, 0x22b59c) ?? "eng" }
+    let video = field_inner(entry, 0xe0)
+    let audio = field_inner(entry, 0xe1)
+    let width = narrow(field_uint(video, 0xb0) ?? 0)
+    let height = narrow(field_uint(video, 0xba) ?? 0)
+    let rate = field_float(audio, 0x78b5) ?? (field_float(audio, 0xb5) ?? 8000.0)
+    let sound = kind is .Audio
+    let codec = mkv_codec(codec_id)
+    let track = Track {
+        index,
+        id: own.number,
+        kind,
+        codec,
+        codec_id: move codec_id,
+        codec_private: move private,
+        time_base: base,
+        language: move language,
+        title: field_label(entry, 0x536e),
+        default: (field_uint(entry, 0x88) ?? 1) != 0,
+        forced: (field_uint(entry, 0x55aa) ?? 0) != 0,
+        enabled: (field_uint(entry, 0xb9) ?? 1) != 0,
+        width,
+        height,
+        display_width: narrow(field_uint(video, 0x54b0) ?? width.to_u64()),
+        display_height: narrow(field_uint(video, 0x54ba) ?? height.to_u64()),
+        color: read_color(field_inner(video, 0x55b0)),
+        sample_rate: if sound { rate.round().to_u32() } else { 0 },
+        channels: if sound { narrow(field_uint(audio, 0x9f) ?? 1) } else { 0 },
+        bit_depth: narrow(field_uint(audio, 0x6264) ?? (field_uint(field_inner(video, 0x55b0), 0x55b2) ?? 0)),
+        default_duration: match field_uint(entry, 0x23e383) {
+            .Some(ns) if ns > 0 && ns <= 0xffffffffff => .Some(ns),
+            _ => .None,
+        },
+    }
+    (track, own)
+}
+
+priv fn read_color(color: Fields) -> Option<Color> {
+    if color.list.is_empty() { return .None }
+    let code = Color {
+        primaries: std.num.min(field_uint(color, 0x55bb) ?? 2, 0xffff).to_u16(),
+        transfer: std.num.min(field_uint(color, 0x55ba) ?? 2, 0xffff).to_u16(),
+        matrix: std.num.min(field_uint(color, 0x55b1) ?? 2, 0xffff).to_u16(),
+        full_range: field_uint(color, 0x55b9) == .Some(2),
+    }
+    if (code == Color {}) { .None } else { .Some(code) }
+}
+
+priv fn read_encodings(encodings: Fields, mut own: MkvTrack, mut private: Vec<u8>) {
+    if encodings.list.len() > 1 {
+        own.refused = .Some("layered encodings")
+        return
+    }
+    let encoding = field_inner(encodings, 0x6240)
+    let scope = field_uint(encoding, 0x5032) ?? 1
+    if (field_uint(encoding, 0x5033) ?? 0) != 0 {
+        own.refused = .Some("encryption")
+        return
+    }
+    let compression = field_inner(encoding, 0x5034)
+    match field_uint(compression, 0x4254) ?? 0 {
+        0 => {
+            if scope & 2 != 0 { private = inflate(private) ?? [] }
+            own.zlib = scope & 1 != 0
+        }
+        3 => {
+            let prefix = field_bytes(compression, 0x4255) ?? []
+            if scope & 2 != 0 {
+                let whole = prefix.clone()
+                whole.push_bytes(private)
+                private = move whole
+            }
+            if scope & 1 != 0 { own.strip = move prefix }
+        }
+        1 => own.refused = .Some("bzlib compression"),
+        2 => own.refused = .Some("LZO compression"),
+        _ => own.refused = .Some("unknown compression"),
+    }
+}
+
+priv const MAX_INFLATED: u64 = 16 * 1024 * 1024
+
+priv fn inflate(data: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let limit = std.compress.deflate.Options { max_out: MAX_INFLATED, max_blocks: 65_536 }
+    let done = try std.compress.deflate.inflate_zlib_consumed_into(data, limit, mut out)
+    if done.is_ok() { .Some(move out) } else { .None }
+}
+
+priv fn read_cues(mut r: Reader, at: Option<u64>, start: u64) -> Vec<Cue> needs { Source } fails { Error } {
+    let out: Vec<Cue> = []
+    let .Some(place) = at else { return out }
+    r.at = place
+    let .Some(cues) = read_element(mut r) else { return out }
+    if cues.id != CUES || cues.size > MAX_CUES_BYTES { return out }
+    while read_child(mut r, element_end(cues)) is .Some(e) {
+        if e.id == 0xbb { read_cue(mut r, element_end(e), start, mut out) }
+        if out.len() > MAX_CUES { fail .LimitExceeded { what: "more than $MAX_CUES index entries" } }
+        r.at = element_end(e)
+    }
+    out
+}
+
+priv fn read_cue(mut r: Reader, end: u64, start: u64, mut out: Vec<Cue>) needs { Source } {
+    let first = out.len()
+    let time: Option<u64> = .None
+    while read_child(mut r, end) is .Some(e) {
+        if e.id == 0xb3 && e.size <= 8 { time = read_uint(mut r, e.size) }
+        if e.id == 0xb7 && out.len() <= MAX_CUES {
+            let track: Option<u64> = .None
+            let cluster: Option<u64> = .None
+            while read_child(mut r, element_end(e)) is .Some(p) {
+                if p.id == 0xf7 && p.size <= 8 { track = read_uint(mut r, p.size) }
+                if p.id == 0xf1 && p.size <= 8 { cluster = read_uint(mut r, p.size) }
+                r.at = element_end(p)
+            }
+            if cluster is .Some(at) { out.push(Cue { time: 0, cluster: start.saturating_add(at), track }) }
+        }
+        r.at = element_end(e)
+    }
+    if time is .Some(time) {
+        for i in first..out.len() { out[i].time = time }
+    } else {
+        out.truncate(first)
+    }
+}
+
+priv fn read_chapters(section: Fields, mut out: Vec<Chapter>) {
+    let chosen: Option<Field> = .None
+    for field in section.list {
+        if field.id != 0x45b9 { continue }
+        if chosen.is_none() || field_uint(field_fields(section, field), 0x45db) == .Some(1) {
+            chosen = .Some(field)
+            if field_uint(field_fields(section, field), 0x45db) == .Some(1) { break }
+        }
+    }
+    if chosen is .Some(edition) { read_atoms(field_fields(section, edition), 0, mut out) }
+}
+
+priv fn read_atoms(parent: Fields, depth: u64, mut out: Vec<Chapter>) {
+    for field in parent.list {
+        if field.id != CHAPTER_ATOM || out.len() >= MAX_ITEMS { continue }
+        let atom = field_fields(parent, field)
+        let shown = field_inner(atom, 0x80)
+        out.push(Chapter {
+            start_ns: field_uint(atom, 0x91) ?? 0,
+            end_ns: field_uint(atom, 0x92),
+            title: field_text(shown, 0x85) ?? "",
+            language: field_label(shown, 0x437d) ?? (field_label(shown, 0x437c) ?? "eng"),
+            depth,
+            hidden: (field_uint(atom, 0x98) ?? 0) != 0,
+        })
+        if depth + 1 < MAX_DEPTH { read_atoms(atom, depth + 1, mut out) }
+    }
+}
+
+priv fn read_tags(section: Fields, tracks: Vec<MkvTrack>, mut out: Vec<Tag>) {
+    for field in section.list {
+        if field.id != 0x7373 { continue }
+        let tag = field_fields(section, field)
+        let targets = field_inner(tag, 0x63c0)
+        let target: TagTarget = .File
+        for id in [0x63c5u64, 0x63c4, 0x63c9, 0x63c6] {
+            let uid = field_uint(targets, id) ?? 0
+            if uid == 0 { continue }
+            target = .Other(uid)
+            if id == 0x63c5 && tracks.find_index({ t => t.uid == uid }) is .Some(index) { target = .Track(index) }
+            break
+        }
+        read_simple_tags(tag, "", target, 0, mut out)
+    }
+}
+
+priv fn read_simple_tags(parent: Fields, prefix: str, target: TagTarget, depth: u64, mut out: Vec<Tag>) {
+    for field in parent.list {
+        if field.id != SIMPLE_TAG || out.len() >= MAX_ITEMS { continue }
+        let simple = field_fields(parent, field)
+        let own = field_text(simple, 0x45a3) ?? ""
+        let name = if prefix.is_empty() { own } else { "$prefix/$own" }
+        if field_text(simple, 0x4487) is .Some(value) {
+            out.push(Tag {
+                name: name.clone(),
+                value,
+                language: field_label(simple, 0x447b) ?? (field_label(simple, 0x447a) ?? "und"),
+                target,
+            })
+        }
+        if depth + 1 < MAX_DEPTH && name.len() < 1024 { read_simple_tags(simple, name, target, depth + 1, mut out) }
+    }
+}
+
+priv fn read_attachments(mut r: Reader, at: Option<u64>, end: u64) -> Vec<Attachment> needs { Source } {
+    let out: Vec<Attachment> = []
+    let .Some(place) = at else { return out }
+    r.at = place
+    let .Some(section) = read_child(mut r, end) else { return out }
+    if section.id != ATTACHMENTS { return out }
+    while read_child(mut r, element_end(section)) is .Some(file) {
+        if file.id == 0x61a7 && out.len() < MAX_ITEMS {
+            let found = Attachment { name: "", mime: "", size: 0, at: 0 }
+            while read_child(mut r, element_end(file)) is .Some(e) {
+                if e.id == 0x465c {
+                    found.at = e.body
+                    found.size = e.size
+                } else if e.size <= 65_536 {
+                    let body = read_bytes(mut r, e.size) ?? []
+                    match e.id {
+                        0x467e => found.description = text_of(move body),
+                        0x466e => found.name = text_of(move body),
+                        0x4660 => found.mime = text_of(move body),
+                        0x46ae => if body.len() <= 8 { found.uid = big_endian(body) },
+                        _ => {}
+                    }
+                }
+                r.at = element_end(e)
+            }
+            out.push(move found)
+        }
+        r.at = element_end(file)
+    }
+    out
+}
